@@ -15,10 +15,14 @@ cd build
 
 | Key / mouse | Action |
 |---|---|
-| Arrow keys | Move the camera (up/down/left/right) |
-| Mouse | Move the light (x/y) |
-| W / S | Move the light back / forward |
-| R | Reset the camera and the light |
+| W / S | Move forward / back |
+| A / D | Move left / right (strafe) |
+| E / Q | Move up / down |
+| Left / Right arrows | Turn left / right |
+| Up / Down arrows | Look up / down |
+| Right mouse button + drag | Look around |
+| Left Shift (hold) | Move 3× faster |
+| R | Reset the camera |
 | Space | Save the shadow map to `depth_light.png` |
 | Esc | Quit |
 

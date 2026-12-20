@@ -1,11 +1,12 @@
 #version 330 core
 
-// Lab 3: Lambertian point-light shading + shadow mapping + tone mapping + gamma.
-// Used by lab3_cornellbox and lab3_myscene.
+// Room shading: Lab 2 texture lookup + Lab 3 Lambertian point light, shadow mapping,
+// tone mapping and gamma.
 
 in vec3 color;
 in vec3 worldPosition;
 in vec3 worldNormal;
+in vec2 uv;
 
 out vec3 finalColor;
 
@@ -13,6 +14,7 @@ uniform vec3 lightPosition;
 uniform vec3 lightIntensity;
 uniform mat4 lightSpaceMatrix;   // light projection * light view (same matrix as the shadow pass)
 uniform sampler2D shadowMap;     // depth rendered from the light, values in [0, 1]
+uniform sampler2D textureSampler; // surface texture (floor tiles or wall plaster)
 
 // Returns 1.0 when lit, 0.2 when in shadow (the lab's darkening factor), averaged over a
 // 3x3 neighbourhood of shadow-map texels (percentage-closer filtering) to soften the edges.
@@ -57,9 +59,12 @@ void main()
 	float dist = length(L);
 	L = L / dist;
 
+	// Albedo = vertex colour * texture colour (Lab 2)
+	vec3 albedo = color * texture(textureSampler, uv).rgb;
+
 	// Lambertian BRDF (albedo / pi) * cos(theta) * point-light intensity with inverse-square falloff
 	float cosTheta = max(dot(N, L), 0.0);
-	vec3 radiance = color / 3.14159 * lightIntensity * cosTheta / (dist * dist);
+	vec3 radiance = albedo / 3.14159 * lightIntensity * cosTheta / (dist * dist);
 
 	radiance *= shadowFactor(N, L);
 
