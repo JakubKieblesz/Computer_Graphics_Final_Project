@@ -1,0 +1,31 @@
+# Build output (CMake / Visual Studio / CLion)
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+*.exe
+*.pdb
+*.ilk
+*.exp
+# (*.obj and *.lib are deliberately not listed: compiler output only appears inside build/,
+#  and .obj is also the Wavefront 3D model format.)
+
+# IDE and editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# OS clutter
+.DS_Store
+__MACOSX/
+Thumbs.db
+desktop.ini
+
+# Debug images written at runtime (e.g. saved depth maps)
+depth_*.png
+
+# Note: models (.gltf/.glb/.bin), textures (.jpg/.png) and shaders are NOT ignored:
+# the brief requires all 3D scene data to be in the submitted repository.
