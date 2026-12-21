@@ -1,16 +1,27 @@
 #version 330 core
 
-// Scene shading, used for both the room shells (room.vert) and the instanced objects
-// (object.vert): Lab 2 texture lookup + Lab 3 Lambertian point light, shadow mapping,
-// tone mapping and gamma, then distance fog.
+// Scene shading, used for the room shells (room.vert), the instanced objects (object.vert)
+// and the character (bot.vert): Lab 2 texture lookup + Lab 3 Lambertian point light and
+// shadow mapping.
+//
+// The result is not shown directly. It is written into the G-buffer (several textures of
+// one FBO, "multiple render targets"), and the post-processing passes in main.cpp use it
+// for SSAO and bloom. The final composite pass adds the ambient light, tone maps, applies
+// gamma and fog (composite.frag).
 
 in vec3 color;
 in vec3 worldPosition;
 in vec3 worldNormal;
 in vec2 uv;
 
-out vec3 finalColor;
+layout(location = 0) out vec3 hdrColor;      // direct light (with shadows) + emission, linear HDR, before exposure
+layout(location = 1) out vec4 albedoFog;     // rgb = albedo (the ambient light is added later), a = fog factor
+layout(location = 2) out vec3 viewNormal;    // view-space normal, for SSAO
+layout(location = 3) out vec3 viewPosition;  // view-space position, for SSAO
 
+uniform mat4 view;               // camera view matrix (world -> view space)
+uniform vec3 emission;           // light given off by the surface itself (the ceiling light panels)
+uniform int shadowsOn;           // 0 turns the shadows off (H key)
 uniform float roomSize;          // rooms are centred on multiples of roomSize in x and z
 uniform float lightHeight;       // every room has its light at this height, above its centre
 uniform vec3 lightIntensity;
@@ -96,17 +107,25 @@ void main()
 
 	// Shadows from this room's own light (rooms near the camera only, see shadowFactor).
 	// Thanks to the floating origin (see main.cpp) the camera is always in room (0, 0).
-	radiance *= shadowFactor(N, L, roomIndex);
+	if (shadowsOn == 1)
+		radiance *= shadowFactor(N, L, roomIndex);
 
-	// Exposure, Reinhard tone mapping c = v / (1 + v), then gamma 2.2 for display
-	radiance *= 20.0;
-	radiance = radiance / (1.0 + radiance);
-	vec3 displayColor = pow(radiance, vec3(1.0 / 2.2));
+	// A light source (the ceiling panel) shows its own emission. It is not lit by the
+	// point light, which sits just below it.
+	if (emission != vec3(0.0))
+		radiance = emission;
 
-	// Distance fog (exponential squared): f = exp(-(d * density)^2) is 1 near the camera and
-	// goes to 0 far away, where the colour becomes the background colour. This hides the edge
-	// of the grid of rooms, so new rooms never visibly "pop in".
+	// G-buffer outputs (tone mapping and gamma happen later, in composite.frag)
+	hdrColor = radiance;
+
+	// Distance fog factor (exponential squared): f = exp(-(d * density)^2) is 1 near the
+	// camera and goes to 0 far away, where the colour becomes the background colour. This
+	// hides the edge of the grid of rooms. It is stored here and applied in composite.frag.
 	float d = length(worldPosition - cameraPosition) * fogDensity;
 	float f = exp(-d * d);
-	finalColor = mix(fogColor, displayColor, f);
+	albedoFog = vec4(albedo, f);
+
+	// The view matrix only rotates and translates, so mat3(view) is fine for the normal
+	viewNormal = normalize(mat3(view) * N);
+	viewPosition = (view * vec4(worldPosition, 1.0)).xyz;
 }

@@ -82,9 +82,34 @@ static glm::vec3 getCameraFront() {
 
 // Lighting. Every room has a white point light at its ceiling centre. (Lab 3's light was a
 // mix of 500/600/700 nm wavelengths, which is yellowish and made blue walls look grey.
-// This white light has about the same brightness as it.)
-static glm::vec3 lightIntensity(25000.0f, 25000.0f, 25000.0f);
-static float lightHeight = 500.0f;
+// This white light has about the same brightness on the floor as it.)
+// The light sits just below the light panel (at 549), like the area light of a real Cornell
+// box, so the ceiling only gets grazing light and the glowing panel stands out.
+static glm::vec3 lightIntensity(30000.0f, 30000.0f, 30000.0f);
+static float lightHeight = 545.0f;
+
+// The ceiling light panels glow (emission, before exposure). After the exposure of 20 they
+// are ~20x brighter than white, so they stand out in the bloom bright pass.
+const glm::vec3 lightPanelEmission(1.0f, 1.0f, 1.0f);
+
+// Post-processing settings (see struct PostProcessing)
+static float exposure = 20.0f;			// HDR colour multiplier before tone mapping (Lab 3's value)
+static float ambient = 0.005f;			// ambient light (before exposure): stands in for indirect light
+static float bloomThreshold = 2.0f;		// only the brightness above this (after exposure) glows
+static float bloomStrength = 0.5f;		// how much of the blurred glow is added back
+static int bloomBlurPasses = 4;			// each pass = one horizontal + one vertical Gaussian blur
+static float ssaoRadius = 40.0f;		// size of the SSAO hemisphere, world units
+static float ssaoBias = 2.0f;			// depth offset against self-occlusion
+
+// Toggles for the video (see key_callback)
+static bool bloomOn = true;			// B
+static bool ssaoOn = true;			// O
+static bool showAO = false;			// V: show the raw ambient occlusion buffer
+static bool shadowsOn = true;		// H
+
+// Camera view matrix of the current frame (global, like the labs' camera globals, because
+// room.frag needs it for the view-space G-buffer outputs)
+static glm::mat4 viewMatrix(1.0f);
 
 // Fog
 const glm::vec3 backgroundColor(0.05f, 0.05f, 0.08f);
@@ -106,7 +131,7 @@ static int framebufferHeight = 0;
 
 // Light-space frustum for the shadow map: the light looks straight down (-Y) from its position.
 // 90 degrees covers the whole floor from the ceiling. Near/far are kept tight around the scene
-// (the light is at most ~530 units above the floor) so the 24-bit depth buffer has good precision.
+// (the light is 545 units above the floor) so the 24-bit depth buffer has good precision.
 static float depthFoV = 90.f;
 static float depthNear = 50.f;
 static float depthFar = 700.f;
@@ -208,6 +233,8 @@ static GLuint createPlasterTexture() {
 // vp is projection * view of whoever is rendering (the camera, or the light in the shadow pass).
 static void setSceneUniforms(GLuint programID, glm::mat4 vp, GLuint shadowTexture) {
 	glUniformMatrix4fv(glGetUniformLocation(programID, "VP"), 1, GL_FALSE, &vp[0][0]);
+	glUniformMatrix4fv(glGetUniformLocation(programID, "view"), 1, GL_FALSE, &viewMatrix[0][0]);
+	glUniform1i(glGetUniformLocation(programID, "shadowsOn"), shadowsOn ? 1 : 0);
 	glUniform1f(glGetUniformLocation(programID, "roomSize"), roomSize);
 	glUniform1f(glGetUniformLocation(programID, "lightHeight"), lightHeight);
 	glUniform3fv(glGetUniformLocation(programID, "lightIntensity"), 1, &lightIntensity[0]);
@@ -296,9 +323,9 @@ struct Room {
 	std::vector<GLfloat> uv_buffer_data;
 	std::vector<GLuint> index_buffer_data;
 
-	// The mesh is drawn in four parts (index ranges), so each part can have its own
-	// texture or colour: floor | ceiling, front/back walls, light | left wall | right wall
-	int floorEnd, plainEnd, leftWallEnd;
+	// The mesh is drawn in five parts (index ranges), so each part can have its own
+	// texture, colour or emission: floor | ceiling, front/back walls | light panel | left wall | right wall
+	int floorEnd, plainEnd, lightEnd, leftWallEnd;
 
 	// OpenGL buffers
 	GLuint vertexArrayID;
@@ -389,13 +416,16 @@ struct Room {
 		addQuad(glm::vec3(-s, 0, -s), glm::vec3(s, 0, -s), glm::vec3(s, 0, s), glm::vec3(-s, 0, s), glm::vec3(0, 1, 0), white);
 		floorEnd = (int)index_buffer_data.size();
 
-		// Ceiling, back and front walls, light panel (always white)
+		// Ceiling, back and front walls (always white)
 		addQuad(glm::vec3(-s, h, -s), glm::vec3(s, h, -s), glm::vec3(s, h, s), glm::vec3(-s, h, s), glm::vec3(0, -1, 0), white);
 		addWallWithDoor(glm::vec3(-s, 0, -s), glm::vec3(1, 0, 0), glm::vec3(0, 0, 1), white);	// back wall (z = -s)
 		addWallWithDoor(glm::vec3(s, 0, s), glm::vec3(-1, 0, 0), glm::vec3(0, 0, -1), white);	// front wall (z = +s)
-		float lx = 65.0f, lz = 52.5f;	// light panel, same size as the Cornell box light
-		addQuad(glm::vec3(-lx, h - 1, -lz), glm::vec3(lx, h - 1, -lz), glm::vec3(lx, h - 1, lz), glm::vec3(-lx, h - 1, lz), glm::vec3(0, -1, 0), one);
 		plainEnd = (int)index_buffer_data.size();
+
+		// Light panel (drawn with emission, so it glows)
+		float lx = 65.0f, lz = 52.5f;	// same size as the Cornell box light
+		addQuad(glm::vec3(-lx, h - 1, -lz), glm::vec3(lx, h - 1, -lz), glm::vec3(lx, h - 1, lz), glm::vec3(-lx, h - 1, lz), glm::vec3(0, -1, 0), one);
+		lightEnd = (int)index_buffer_data.size();
 
 		// Left and right walls (coloured per room)
 		addWallWithDoor(glm::vec3(-s, 0, s), glm::vec3(0, 0, -1), glm::vec3(1, 0, 0), one);	// left wall (x = -s)
@@ -470,7 +500,9 @@ struct Room {
 		setSceneUniforms(programID, vp, shadowTexture);
 		GLuint roomOffsetID = glGetUniformLocation(programID, "roomOffset");
 		GLuint tintID = glGetUniformLocation(programID, "tint");
+		GLuint emissionID = glGetUniformLocation(programID, "emission");
 		glm::vec3 one(1.0f);
+		glm::vec3 zero(0.0f);
 
 		glActiveTexture(GL_TEXTURE1);
 		for (size_t i = 0; i < rooms.size(); i++) {
@@ -479,13 +511,17 @@ struct Room {
 			// Floor with the tile texture
 			glBindTexture(GL_TEXTURE_2D, floorTextureID);
 			glUniform3fv(tintID, 1, &one[0]);
+			glUniform3fv(emissionID, 1, &zero[0]);
 			drawRange(0, floorEnd);
 
 			// Everything else with the plaster texture
 			glBindTexture(GL_TEXTURE_2D, wallTextureID);
 			drawRange(floorEnd, plainEnd);
+			glUniform3fv(emissionID, 1, &lightPanelEmission[0]);	// the light panel glows
+			drawRange(plainEnd, lightEnd);
+			glUniform3fv(emissionID, 1, &zero[0]);
 			glUniform3fv(tintID, 1, &rooms[i].leftColor[0]);
-			drawRange(plainEnd, leftWallEnd);
+			drawRange(lightEnd, leftWallEnd);
 			glUniform3fv(tintID, 1, &rooms[i].rightColor[0]);
 			drawRange(leftWallEnd, (int)index_buffer_data.size());
 		}
@@ -1381,6 +1417,273 @@ static void generateWorld(InstancedMesh &blocks, InstancedMesh &spheres) {
 	redrawAllShadows = true;	// the rooms around the camera are different now
 }
 
+// ---------------------------------------------------------------------------
+// Post-processing (Tutorial 9): the scene is drawn into a G-buffer FBO instead of
+// the screen, then full-screen passes compute the screen-space effects:
+//   G-buffer -> SSAO -> SSAO blur -> bloom bright pass -> bloom blur (ping-pong)
+//            -> composite (ambient * AO, exposure, bloom, tone mapping, gamma, fog) -> screen
+// ---------------------------------------------------------------------------
+
+// A texture to render into (an FBO attachment). Clamp to edge, so blurs and SSAO samples
+// near the border of the screen do not wrap around to the other side.
+static GLuint createRenderTexture(int width, int height, GLint internalFormat, GLenum format, GLint filter) {
+	GLuint texture;
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, GL_FLOAT, NULL);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	return texture;
+}
+
+// An FBO with a single colour texture (used by the SSAO and bloom passes)
+static GLuint createFramebuffer(GLuint texture) {
+	GLuint fbo;
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+		std::cerr << "Post-processing framebuffer is incomplete." << std::endl;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	return fbo;
+}
+
+struct PostProcessing {
+	int width, height;				// full resolution (the window's framebuffer)
+	int bloomWidth, bloomHeight;	// bloom runs at half resolution (cheaper, and a wider glow)
+
+	// G-buffer: the scene pass writes 4 textures at once (multiple render targets)
+	GLuint gBufferFBO;
+	GLuint depthRenderbuffer;
+	GLuint hdrTexture;			// 0: direct light + emission (HDR)
+	GLuint albedoTexture;		// 1: albedo, fog factor in alpha
+	GLuint normalTexture;		// 2: view-space normal
+	GLuint positionTexture;		// 3: view-space position
+
+	// SSAO
+	GLuint ssaoFBO, ssaoTexture;			// raw (noisy) ambient occlusion
+	GLuint ssaoBlurFBO, ssaoBlurTexture;	// blurred
+	GLuint noiseTexture;					// 4x4 random rotations
+	std::vector<glm::vec3> ssaoKernel;		// 16 sample points in a hemisphere
+
+	// Bloom: two half-resolution textures to ping-pong the blur between
+	GLuint bloomFBO[2], bloomTexture[2];
+
+	// Full-screen quad
+	GLuint quadVertexArrayID, quadVertexBufferID;
+
+	// Shader programs
+	GLuint ssaoProgramID, ssaoBlurProgramID, brightProgramID, blurProgramID, compositeProgramID;
+
+	void initialize(int w, int h) {
+		width = w;
+		height = h;
+		bloomWidth = w / 2;
+		bloomHeight = h / 2;
+
+		// ---- G-buffer ----
+		// RGBA16F (half floats) keeps HDR values above 1. The position needs more precision
+		// (32-bit floats), because SSAO compares depths that differ by only a few units.
+		glGenFramebuffers(1, &gBufferFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, gBufferFBO);
+		hdrTexture = createRenderTexture(width, height, GL_RGBA16F, GL_RGBA, GL_LINEAR);	// linear: the bright pass downsamples it
+		albedoTexture = createRenderTexture(width, height, GL_RGBA16F, GL_RGBA, GL_NEAREST);
+		normalTexture = createRenderTexture(width, height, GL_RGBA16F, GL_RGBA, GL_NEAREST);
+		positionTexture = createRenderTexture(width, height, GL_RGBA32F, GL_RGBA, GL_NEAREST);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hdrTexture, 0);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, albedoTexture, 0);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, normalTexture, 0);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT3, GL_TEXTURE_2D, positionTexture, 0);
+		// Fragment shader output location i goes to colour attachment i
+		GLenum drawBuffers[4] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3 };
+		glDrawBuffers(4, drawBuffers);
+		// Depth buffer for the depth test (never read, so a renderbuffer instead of a texture)
+		glGenRenderbuffers(1, &depthRenderbuffer);
+		glBindRenderbuffer(GL_RENDERBUFFER, depthRenderbuffer);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRenderbuffer);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			std::cerr << "G-buffer framebuffer is incomplete." << std::endl;
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+		// ---- SSAO ----
+		ssaoTexture = createRenderTexture(width, height, GL_R16F, GL_RED, GL_NEAREST);
+		ssaoFBO = createFramebuffer(ssaoTexture);
+		ssaoBlurTexture = createRenderTexture(width, height, GL_R16F, GL_RED, GL_LINEAR);
+		ssaoBlurFBO = createFramebuffer(ssaoBlurTexture);
+
+		// Sample kernel: random points inside a unit hemisphere around +Z (z >= 0).
+		// More of them are placed close to the centre (scale grows with i^2), because
+		// nearby geometry matters most for occlusion.
+		std::mt19937 rng(7);
+		std::uniform_real_distribution<float> random01(0.0f, 1.0f);
+		for (int i = 0; i < 16; i++) {
+			glm::vec3 s(random01(rng) * 2.0f - 1.0f, random01(rng) * 2.0f - 1.0f, random01(rng));
+			s = glm::normalize(s) * random01(rng);
+			float scale = (float)i / 16.0f;
+			scale = 0.1f + 0.9f * scale * scale;	// lerp(0.1, 1.0, scale^2)
+			ssaoKernel.push_back(s * scale);
+		}
+
+		// Noise: 4x4 random vectors in the XY plane, used to rotate the kernel around the
+		// normal differently at neighbouring pixels (repeat wrapping tiles it over the screen)
+		std::vector<glm::vec3> noise;
+		for (int i = 0; i < 16; i++)
+			noise.push_back(glm::vec3(random01(rng) * 2.0f - 1.0f, random01(rng) * 2.0f - 1.0f, 0.0f));
+		glGenTextures(1, &noiseTexture);
+		glBindTexture(GL_TEXTURE_2D, noiseTexture);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, 4, 4, 0, GL_RGB, GL_FLOAT, noise.data());
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+
+		// ---- Bloom ----
+		for (int i = 0; i < 2; i++) {
+			bloomTexture[i] = createRenderTexture(bloomWidth, bloomHeight, GL_RGBA16F, GL_RGBA, GL_LINEAR);
+			bloomFBO[i] = createFramebuffer(bloomTexture[i]);
+		}
+
+		// ---- Full-screen quad: two triangles covering NDC -1..1 ----
+		static const GLfloat quad[12] = { -1, -1,  1, -1,  1, 1,   -1, -1,  1, 1,  -1, 1 };
+		glGenVertexArrays(1, &quadVertexArrayID);
+		glBindVertexArray(quadVertexArrayID);
+		glGenBuffers(1, &quadVertexBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, quadVertexBufferID);
+		glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+		glBindVertexArray(0);
+
+		// ---- Shaders (all use the same full-screen vertex shader) ----
+		ssaoProgramID = LoadShadersFromFile("../src/shader/screen.vert", "../src/shader/ssao.frag");
+		ssaoBlurProgramID = LoadShadersFromFile("../src/shader/screen.vert", "../src/shader/ssao_blur.frag");
+		brightProgramID = LoadShadersFromFile("../src/shader/screen.vert", "../src/shader/bright.frag");
+		blurProgramID = LoadShadersFromFile("../src/shader/screen.vert", "../src/shader/blur.frag");
+		compositeProgramID = LoadShadersFromFile("../src/shader/screen.vert", "../src/shader/composite.frag");
+		if (ssaoProgramID == 0 || ssaoBlurProgramID == 0 || brightProgramID == 0 || blurProgramID == 0 || compositeProgramID == 0)
+			std::cerr << "Failed to load post-processing shaders." << std::endl;
+	}
+
+	// Binds a texture to a texture unit and points a sampler uniform at it
+	void bindTexture(GLuint programID, const char *name, int unit, GLuint texture) {
+		glActiveTexture(GL_TEXTURE0 + unit);
+		glBindTexture(GL_TEXTURE_2D, texture);
+		glUniform1i(glGetUniformLocation(programID, name), unit);
+	}
+
+	void drawQuad() {
+		glBindVertexArray(quadVertexArrayID);
+		glDrawArrays(GL_TRIANGLES, 0, 6);
+		glBindVertexArray(0);
+	}
+
+	// Call before drawing the scene: it then goes into the G-buffer instead of the screen
+	void beginScene() {
+		glBindFramebuffer(GL_FRAMEBUFFER, gBufferFBO);
+		glViewport(0, 0, width, height);
+		glClearColor(0.0f, 0.0f, 0.0f, 0.0f);	// albedo alpha (fog factor) 0 = background
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		// The background's position is "infinitely far away", so it never occludes anything
+		GLfloat farPosition[4] = { 0.0f, 0.0f, -1.0e6f, 1.0f };
+		glClearBufferfv(GL_COLOR, 3, farPosition);
+	}
+
+	// Runs the post-processing passes and draws the final image on the screen
+	void render(glm::mat4 projection) {
+		glDisable(GL_DEPTH_TEST);	// full-screen passes, no depth needed
+
+		// ---- SSAO (only when it is used) ----
+		if (ssaoOn || showAO) {
+			glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+			glViewport(0, 0, width, height);
+			glUseProgram(ssaoProgramID);
+			bindTexture(ssaoProgramID, "positionTexture", 0, positionTexture);
+			bindTexture(ssaoProgramID, "normalTexture", 1, normalTexture);
+			bindTexture(ssaoProgramID, "noiseTexture", 2, noiseTexture);
+			glUniform3fv(glGetUniformLocation(ssaoProgramID, "samples"), 16, &ssaoKernel[0][0]);
+			glUniformMatrix4fv(glGetUniformLocation(ssaoProgramID, "projection"), 1, GL_FALSE, &projection[0][0]);
+			glUniform2f(glGetUniformLocation(ssaoProgramID, "noiseScale"), width / 4.0f, height / 4.0f);
+			glUniform1f(glGetUniformLocation(ssaoProgramID, "radius"), ssaoRadius);
+			glUniform1f(glGetUniformLocation(ssaoProgramID, "bias"), ssaoBias);
+			drawQuad();
+
+			glBindFramebuffer(GL_FRAMEBUFFER, ssaoBlurFBO);
+			glUseProgram(ssaoBlurProgramID);
+			bindTexture(ssaoBlurProgramID, "ssaoTexture", 0, ssaoTexture);
+			drawQuad();
+		}
+
+		// ---- Bloom (only when it is on) ----
+		if (bloomOn) {
+			// Bright pass into bloom texture 0, at half resolution
+			glViewport(0, 0, bloomWidth, bloomHeight);
+			glBindFramebuffer(GL_FRAMEBUFFER, bloomFBO[0]);
+			glUseProgram(brightProgramID);
+			bindTexture(brightProgramID, "hdrTexture", 0, hdrTexture);
+			glUniform1f(glGetUniformLocation(brightProgramID, "exposure"), exposure);
+			glUniform1f(glGetUniformLocation(brightProgramID, "threshold"), bloomThreshold);
+			drawQuad();
+
+			// Separable Gaussian blur, ping-ponging: 0 -> 1 horizontally, then 1 -> 0 vertically.
+			// Repeating it makes the glow wider; the result ends up in bloom texture 0.
+			glUseProgram(blurProgramID);
+			GLuint directionID = glGetUniformLocation(blurProgramID, "direction");
+			for (int i = 0; i < bloomBlurPasses; i++) {
+				glBindFramebuffer(GL_FRAMEBUFFER, bloomFBO[1]);
+				bindTexture(blurProgramID, "image", 0, bloomTexture[0]);
+				glUniform2f(directionID, 1.0f, 0.0f);
+				drawQuad();
+
+				glBindFramebuffer(GL_FRAMEBUFFER, bloomFBO[0]);
+				bindTexture(blurProgramID, "image", 0, bloomTexture[1]);
+				glUniform2f(directionID, 0.0f, 1.0f);
+				drawQuad();
+			}
+		}
+
+		// ---- Composite onto the screen ----
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glViewport(0, 0, width, height);
+		glUseProgram(compositeProgramID);
+		bindTexture(compositeProgramID, "hdrTexture", 0, hdrTexture);
+		bindTexture(compositeProgramID, "albedoTexture", 1, albedoTexture);
+		bindTexture(compositeProgramID, "aoTexture", 2, ssaoBlurTexture);
+		bindTexture(compositeProgramID, "bloomTexture", 3, bloomTexture[0]);
+		glUniform1f(glGetUniformLocation(compositeProgramID, "ambient"), ambient);
+		glUniform1f(glGetUniformLocation(compositeProgramID, "exposure"), exposure);
+		glUniform1f(glGetUniformLocation(compositeProgramID, "bloomStrength"), bloomOn ? bloomStrength : 0.0f);
+		glUniform1i(glGetUniformLocation(compositeProgramID, "ssaoOn"), ssaoOn ? 1 : 0);
+		glUniform1i(glGetUniformLocation(compositeProgramID, "showAO"), showAO ? 1 : 0);
+		glUniform3fv(glGetUniformLocation(compositeProgramID, "fogColor"), 1, &backgroundColor[0]);
+		drawQuad();
+
+		glActiveTexture(GL_TEXTURE0);
+		glEnable(GL_DEPTH_TEST);
+	}
+
+	void cleanup() {
+		glDeleteFramebuffers(1, &gBufferFBO);
+		glDeleteRenderbuffers(1, &depthRenderbuffer);
+		GLuint textures[6] = { hdrTexture, albedoTexture, normalTexture, positionTexture, ssaoTexture, ssaoBlurTexture };
+		glDeleteTextures(6, textures);
+		glDeleteTextures(1, &noiseTexture);
+		glDeleteFramebuffers(1, &ssaoFBO);
+		glDeleteFramebuffers(1, &ssaoBlurFBO);
+		glDeleteFramebuffers(2, bloomFBO);
+		glDeleteTextures(2, bloomTexture);
+		glDeleteBuffers(1, &quadVertexBufferID);
+		glDeleteVertexArrays(1, &quadVertexArrayID);
+		glDeleteProgram(ssaoProgramID);
+		glDeleteProgram(ssaoBlurProgramID);
+		glDeleteProgram(brightProgramID);
+		glDeleteProgram(blurProgramID);
+		glDeleteProgram(compositeProgramID);
+	}
+};
+
 // Keyboard movement is read every frame (not in key_callback) so that it is
 // smooth and independent of the key-repeat rate: distance = speed * deltaTime.
 static void updateCamera(float deltaTime) {
@@ -1448,9 +1751,6 @@ int main(void)
 	// Size of the window's framebuffer. Usually this is the size of the window itself, but on some platforms like Mac it can be 2x the size of the window.
     glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
 
-	// Background (the same colour as the fog)
-	glClearColor(backgroundColor.r, backgroundColor.g, backgroundColor.b, 0.0f);
-
 	glEnable(GL_DEPTH_TEST);
 	glEnable(GL_CULL_FACE);
 
@@ -1480,6 +1780,10 @@ int main(void)
 	spheres.initialize(objectProgramID, plasterTexture);
 
 	generateWorld(blocks, spheres);
+
+	// G-buffer and the post-processing passes (SSAO, bloom, composite)
+	PostProcessing post;
+	post.initialize(framebufferWidth, framebufferHeight);
 
 	// The jogging character (Lab 4)
 	MyBot bot;
@@ -1532,7 +1836,7 @@ int main(void)
 	float botTime = 0.0f;	// how long the character has been jogging
 
 	// Camera setup
-    glm::mat4 viewMatrix, projectionMatrix;
+    glm::mat4 projectionMatrix;
 	projectionMatrix = glm::perspective(glm::radians(FoV), (float)windowWidth / windowHeight, zNear, zFar);
 
 	do
@@ -1607,10 +1911,8 @@ int main(void)
 			}
 		}
 
-		// ---- Pass 2: render the scene from the camera, using the shadow maps ----
-		glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		glViewport(0, 0, framebufferWidth, framebufferHeight);
-		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		// ---- Pass 2: render the scene from the camera into the G-buffer, using the shadow maps ----
+		post.beginScene();
 
 		viewMatrix = glm::lookAt(cameraPosition, cameraPosition + getCameraFront(), up);
 		glm::mat4 vp = projectionMatrix * viewMatrix;
@@ -1619,6 +1921,9 @@ int main(void)
 		blocks.render(vp, depthTexture);
 		spheres.render(vp, depthTexture);
 		bot.render(vp, depthTexture);
+
+		// ---- Passes 3+: SSAO, bloom and the composite onto the screen ----
+		post.render(projectionMatrix);
 
 		// FPS (and the room the camera is in) in the window title, updated every 2 seconds
 		fpsTime += deltaTime;
@@ -1650,6 +1955,7 @@ int main(void)
 	blocks.cleanup();
 	spheres.cleanup();
 	bot.cleanup();
+	post.cleanup();
 	glDeleteTextures(1, &floorTexture);
 	glDeleteTextures(1, &plasterTexture);
 	glDeleteProgram(roomProgramID);
@@ -1677,6 +1983,16 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 	{
 		fogOn = !fogOn;
 	}
+
+	// Toggles for the screen-space effects and shadows (to show each one in the video)
+	if (key == GLFW_KEY_B && action == GLFW_PRESS)
+		bloomOn = !bloomOn;
+	if (key == GLFW_KEY_O && action == GLFW_PRESS)
+		ssaoOn = !ssaoOn;
+	if (key == GLFW_KEY_V && action == GLFW_PRESS)
+		showAO = !showAO;
+	if (key == GLFW_KEY_H && action == GLFW_PRESS)
+		shadowsOn = !shadowsOn;
 
 	if (key == GLFW_KEY_SPACE && action == GLFW_PRESS)
 	{

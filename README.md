@@ -24,6 +24,10 @@ cd build
 | Left Shift (hold) | Move 3× faster |
 | R | Reset the camera to the start view (next to the home room) |
 | F | Toggle distance fog (shows the edge of the room grid) |
+| B | Toggle bloom (glow around the ceiling lights) |
+| O | Toggle screen-space ambient occlusion (SSAO) |
+| V | Show the raw ambient occlusion buffer |
+| H | Toggle shadows |
 | Space | Save the shadow map atlas (5×5 rooms) to `depth_light.png` |
 | Esc | Quit |
 
