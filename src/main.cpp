@@ -2,12 +2,18 @@
 #include <GLFW/glfw3.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+#include <glm/gtc/quaternion.hpp>
 
+// GLTF model loader (as in Lab 4). tinygltf also brings stb_image_write, used to save the shadow map.
+#define TINYGLTF_IMPLEMENTATION
+#define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
-#include <stb/stb_image_write.h>
+#include <tiny_gltf.h>
 
 #include <render/shader.h>
 
+#include <map>
 #include <vector>
 #include <random>
 #include <algorithm>
@@ -37,8 +43,9 @@ const int gridRadius = 4;				// rooms drawn around the camera's room: (2 * 4 + 1
 // ---------------------------------------------------------------------------
 // Camera (free-fly)
 // ---------------------------------------------------------------------------
-// Start in the room in front of the home room, looking through the doorway into it
-const glm::vec3 startPosition(0.0f, 200.0f, 760.0f);
+// Start at eye height in a doorway of room (0, 2), looking into room (0, 1), across the
+// character's path, and on through the next doorway into the home room (0, 0)
+const glm::vec3 startPosition(0.0f, 160.0f, 900.0f);
 const float startYaw = -90.0f;		// degrees, -90 = looking down -Z
 const float startPitch = 0.0f;		// degrees, up/down
 
@@ -73,23 +80,29 @@ static glm::vec3 getCameraFront() {
 	return glm::normalize(front);
 }
 
-// Lighting control (same light as Lab 3). Every room has this light at its ceiling centre.
-const glm::vec3 wave500(0.0f, 255.0f, 146.0f);
-const glm::vec3 wave600(255.0f, 190.0f, 0.0f);
-const glm::vec3 wave700(205.0f, 0.0f, 0.0f);
-static glm::vec3 lightIntensity = 5.0f * (8.0f * wave500 + 15.6f * wave600 + 18.4f * wave700);
+// Lighting. Every room has a white point light at its ceiling centre. (Lab 3's light was a
+// mix of 500/600/700 nm wavelengths, which is yellowish and made blue walls look grey.
+// This white light has about the same brightness as it.)
+static glm::vec3 lightIntensity(25000.0f, 25000.0f, 25000.0f);
 static float lightHeight = 500.0f;
-static glm::vec3 lightPosition(0.0f, lightHeight, 0.0f);	// light of the camera's room (the shadow-casting one)
 
 // Fog
 const glm::vec3 backgroundColor(0.05f, 0.05f, 0.08f);
 static bool fogOn = true;
 static float fogDensity = 1.0f / 1300.0f;	// fog factor exp(-(d * density)^2): ~5% visible at 2240 units (the grid edge)
 
-// Shadow mapping
+// Shadow mapping. Every room near the camera gets its own shadow map, rendered from its own
+// light. The maps are tiles of one big depth texture (an atlas): 5 x 5 tiles for the 5 x 5
+// rooms around the camera. Rooms further away are faded by the fog, so they go without.
+const int shadowRadius = 2;									// rooms with shadows: -2..2 around the camera's room
+const int shadowRooms = 2 * shadowRadius + 1;				// 5 tiles per side
+const int numShadowMaps = shadowRooms * shadowRooms;		// 25 (room.frag has an array of this size)
+const int shadowTileSize = 1024;							// resolution of one room's shadow map
+const int shadowAtlasSize = shadowRooms * shadowTileSize;	// 5120 x 5120 texels in total
+static glm::mat4 lightSpaceMatrices[numShadowMaps];			// light projection * light view, per room
 static glm::vec3 lightUp(0, 0, 1);
-static int shadowMapWidth = 0;
-static int shadowMapHeight = 0;
+static int framebufferWidth = 0;
+static int framebufferHeight = 0;
 
 // Light-space frustum for the shadow map: the light looks straight down (-Y) from its position.
 // 90 degrees covers the whole floor from the ceiling. Near/far are kept tight around the scene
@@ -104,12 +117,8 @@ static bool saveDepth = false;
 // This function retrieves and stores the depth map of the default frame buffer
 // or a particular frame buffer (indicated by FBO ID) to a PNG image.
 static void saveDepthTexture(GLuint fbo, std::string filename) {
-    int width = shadowMapWidth;
-    int height = shadowMapHeight;
-	if (shadowMapWidth == 0 || shadowMapHeight == 0) {
-		width = windowWidth;
-		height = windowHeight;
-	}
+    int width = shadowAtlasSize;
+    int height = shadowAtlasSize;
     int channels = 3;
 
     std::vector<float> depth(width * height);
@@ -197,7 +206,7 @@ static GLuint createPlasterTexture() {
 
 // Uniforms shared by every object drawn with room.frag (lighting, shadows, fog).
 // vp is projection * view of whoever is rendering (the camera, or the light in the shadow pass).
-static void setSceneUniforms(GLuint programID, glm::mat4 vp, glm::mat4 lightSpaceMatrix, GLuint shadowTexture) {
+static void setSceneUniforms(GLuint programID, glm::mat4 vp, GLuint shadowTexture) {
 	glUniformMatrix4fv(glGetUniformLocation(programID, "VP"), 1, GL_FALSE, &vp[0][0]);
 	glUniform1f(glGetUniformLocation(programID, "roomSize"), roomSize);
 	glUniform1f(glGetUniformLocation(programID, "lightHeight"), lightHeight);
@@ -207,8 +216,9 @@ static void setSceneUniforms(GLuint programID, glm::mat4 vp, glm::mat4 lightSpac
 	glUniform3fv(glGetUniformLocation(programID, "fogColor"), 1, &backgroundColor[0]);
 	glUniform1f(glGetUniformLocation(programID, "textureTileSize"), textureTileSize);
 
-	// Shadow map data (texture unit 0)
-	glUniformMatrix4fv(glGetUniformLocation(programID, "lightSpaceMatrix"), 1, GL_FALSE, &lightSpaceMatrix[0][0]);
+	// Shadow map atlas and the light matrix of every tile (texture unit 0)
+	glUniform1i(glGetUniformLocation(programID, "shadowRadius"), shadowRadius);
+	glUniformMatrix4fv(glGetUniformLocation(programID, "lightSpaceMatrices"), numShadowMaps, GL_FALSE, &lightSpaceMatrices[0][0][0]);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, shadowTexture);
 	glUniform1i(glGetUniformLocation(programID, "shadowMap"), 0);
@@ -435,7 +445,7 @@ struct Room {
 	}
 
 	// Draws the shell once for every room in 'rooms'
-	void render(glm::mat4 vp, glm::mat4 lightSpaceMatrix, GLuint shadowTexture, const std::vector<RoomInfo> &rooms) {
+	void render(glm::mat4 vp, GLuint shadowTexture, const std::vector<RoomInfo> &rooms) {
 		glUseProgram(programID);
 		glBindVertexArray(vertexArrayID);
 
@@ -457,7 +467,7 @@ struct Room {
 
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 
-		setSceneUniforms(programID, vp, lightSpaceMatrix, shadowTexture);
+		setSceneUniforms(programID, vp, shadowTexture);
 		GLuint roomOffsetID = glGetUniformLocation(programID, "roomOffset");
 		GLuint tintID = glGetUniformLocation(programID, "tint");
 		glm::vec3 one(1.0f);
@@ -612,7 +622,7 @@ struct InstancedMesh {
 		glBufferData(GL_ARRAY_BUFFER, instanceColors.size() * sizeof(glm::vec3), instanceColors.data(), GL_DYNAMIC_DRAW);
 	}
 
-	void render(glm::mat4 vp, glm::mat4 lightSpaceMatrix, GLuint shadowTexture) {
+	void render(glm::mat4 vp, GLuint shadowTexture) {
 		if (instanceModels.empty()) return;
 
 		glUseProgram(programID);
@@ -643,7 +653,7 @@ struct InstancedMesh {
 
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 
-		setSceneUniforms(programID, vp, lightSpaceMatrix, shadowTexture);
+		setSceneUniforms(programID, vp, shadowTexture);
 		glActiveTexture(GL_TEXTURE1);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glActiveTexture(GL_TEXTURE0);
@@ -667,8 +677,626 @@ struct InstancedMesh {
 	}
 };
 
+// ---------------------------------------------------------------------------
+// Skinned character: the jogging bot from Lab 4 (glTF loaded with tinygltf,
+// keyframe animation, linear blend skinning). The code is Lab 4's MyBot with
+// three changes: it is shaded by room.frag like the rest of the scene, it has
+// a model matrix to place it in the world, and the clip is played "in place"
+// (see updateAnimation) so that we can move it along our own path.
+// ---------------------------------------------------------------------------
+#define BUFFER_OFFSET(i) ((char *)NULL + (i))
+
+struct MyBot {
+	// Shader variable IDs
+	GLuint modelMatrixID;
+	GLuint jointMatricesID;
+	GLuint tintID;
+	GLuint programID;
+	GLuint textureID;
+
+	glm::mat4 modelMatrix;	// where the character is in the world (set every frame by main)
+	glm::vec3 color;
+
+	tinygltf::Model model;
+
+	// Each VAO corresponds to each mesh primitive in the GLTF model
+	struct PrimitiveObject {
+		GLuint vao;
+		std::map<int, GLuint> vbos;
+	};
+	std::vector<PrimitiveObject> primitiveObjects;
+
+	// Skinning
+	struct SkinObject {
+		// Transforms the geometry into the space of the respective joint
+		std::vector<glm::mat4> inverseBindMatrices;
+
+		// Transforms the geometry following the movement of the joints
+		std::vector<glm::mat4> globalJointTransforms;
+
+		// Combined transforms
+		std::vector<glm::mat4> jointMatrices;
+	};
+	std::vector<SkinObject> skinObjects;
+
+	// Animation
+	struct SamplerObject {
+		std::vector<float> input;
+		std::vector<glm::vec4> output;
+		int interpolation;
+	};
+	struct AnimationObject {
+		std::vector<SamplerObject> samplers;	// Animation data
+	};
+	std::vector<AnimationObject> animationObjects;
+
+	glm::mat4 getNodeTransform(const tinygltf::Node& node) {
+		glm::mat4 transform(1.0f);
+
+		if (node.matrix.size() == 16) {
+			transform = glm::make_mat4(node.matrix.data());
+		} else {
+			if (node.translation.size() == 3) {
+				transform = glm::translate(transform, glm::vec3(node.translation[0], node.translation[1], node.translation[2]));
+			}
+			if (node.rotation.size() == 4) {
+				glm::quat q(node.rotation[3], node.rotation[0], node.rotation[1], node.rotation[2]);
+				transform *= glm::mat4_cast(q);
+			}
+			if (node.scale.size() == 3) {
+				transform = glm::scale(transform, glm::vec3(node.scale[0], node.scale[1], node.scale[2]));
+			}
+		}
+		return transform;
+	}
+
+	void computeLocalNodeTransform(const tinygltf::Model& model, int nodeIndex, std::vector<glm::mat4> &localTransforms) {
+		if (nodeIndex < 0 || nodeIndex >= (int)localTransforms.size()) return;
+
+		// First we compute the rest-pose local transform of this node
+		const tinygltf::Node &node = model.nodes[nodeIndex];
+		localTransforms[nodeIndex] = getNodeTransform(node);
+
+		// Then recursively the local transforms of all children of this node
+		for (int childIndex : node.children) {
+			computeLocalNodeTransform(model, childIndex, localTransforms);
+		}
+	}
+
+	void computeGlobalNodeTransform(const tinygltf::Model& model, const std::vector<glm::mat4> &localTransforms,
+		int nodeIndex, const glm::mat4& parentTransform, std::vector<glm::mat4> &globalTransforms) {
+		if (nodeIndex < 0 || nodeIndex >= (int)localTransforms.size()) return;
+
+		// Global = parent's global * local
+		glm::mat4 globalTransform = parentTransform * localTransforms[nodeIndex];
+		globalTransforms[nodeIndex] = globalTransform;
+
+		for (int childIndex : model.nodes[nodeIndex].children) {
+			computeGlobalNodeTransform(model, localTransforms, childIndex, globalTransform, globalTransforms);
+		}
+	}
+
+	std::vector<SkinObject> prepareSkinning(const tinygltf::Model &model) {
+		std::vector<SkinObject> skinObjects;
+
+		// The model's exporter limits each vertex to 4 joints, which is what the shader expects.
+		for (size_t i = 0; i < model.skins.size(); i++) {
+			SkinObject skinObject;
+
+			const tinygltf::Skin &skin = model.skins[i];
+
+			// Read inverseBindMatrices
+			const tinygltf::Accessor &accessor = model.accessors[skin.inverseBindMatrices];
+			assert(accessor.type == TINYGLTF_TYPE_MAT4);
+			const tinygltf::BufferView &bufferView = model.bufferViews[accessor.bufferView];
+			const tinygltf::Buffer &buffer = model.buffers[bufferView.buffer];
+			const float *ptr = reinterpret_cast<const float *>(buffer.data.data() + accessor.byteOffset + bufferView.byteOffset);
+
+			skinObject.inverseBindMatrices.resize(accessor.count);
+			for (size_t j = 0; j < accessor.count; j++) {
+				float m[16];
+				memcpy(m, ptr + j * 16, 16 * sizeof(float));
+				skinObject.inverseBindMatrices[j] = glm::make_mat4(m);
+			}
+
+			assert(skin.joints.size() == accessor.count);
+
+			skinObject.globalJointTransforms.resize(skin.joints.size());
+			skinObject.jointMatrices.resize(skin.joints.size());
+
+			// Global transforms of all joints in the rest pose
+			int rootNodeIndex = skin.joints[0];
+			std::vector<glm::mat4> localNodeTransforms(model.nodes.size(), glm::mat4(1.0f));
+			std::vector<glm::mat4> globalNodeTransforms(model.nodes.size(), glm::mat4(1.0f));
+			computeLocalNodeTransform(model, rootNodeIndex, localNodeTransforms);
+			computeGlobalNodeTransform(model, localNodeTransforms, rootNodeIndex, glm::mat4(1.0f), globalNodeTransforms);
+
+			// Joint matrix = global joint transform * inverse bind matrix
+			for (size_t j = 0; j < skin.joints.size(); ++j) {
+				skinObject.globalJointTransforms[j] = globalNodeTransforms[skin.joints[j]];
+				skinObject.jointMatrices[j] = skinObject.globalJointTransforms[j] * skinObject.inverseBindMatrices[j];
+			}
+
+			skinObjects.push_back(skinObject);
+		}
+		return skinObjects;
+	}
+
+	int findKeyframeIndex(const std::vector<float>& times, float animationTime) {
+		int left = 0;
+		int right = (int)times.size() - 1;
+
+		while (left <= right) {
+			int mid = (left + right) / 2;
+
+			if (mid + 1 < (int)times.size() && times[mid] <= animationTime && animationTime < times[mid + 1]) {
+				return mid;
+			}
+			else if (times[mid] > animationTime) {
+				right = mid - 1;
+			}
+			else { // animationTime >= times[mid + 1]
+				left = mid + 1;
+			}
+		}
+
+		// Target not found
+		return (int)times.size() - 2;
+	}
+
+	std::vector<AnimationObject> prepareAnimation(const tinygltf::Model &model) {
+		std::vector<AnimationObject> animationObjects;
+		for (const auto &anim : model.animations) {
+			AnimationObject animationObject;
+
+			for (const auto &sampler : anim.samplers) {
+				SamplerObject samplerObject;
+
+				const tinygltf::Accessor &inputAccessor = model.accessors[sampler.input];
+				const tinygltf::BufferView &inputBufferView = model.bufferViews[inputAccessor.bufferView];
+				const tinygltf::Buffer &inputBuffer = model.buffers[inputBufferView.buffer];
+
+				assert(inputAccessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT);
+				assert(inputAccessor.type == TINYGLTF_TYPE_SCALAR);
+
+				// Input (time) values
+				samplerObject.input.resize(inputAccessor.count);
+				const unsigned char *inputPtr = &inputBuffer.data[inputBufferView.byteOffset + inputAccessor.byteOffset];
+				int stride = inputAccessor.ByteStride(inputBufferView);
+				for (size_t i = 0; i < inputAccessor.count; ++i) {
+					samplerObject.input[i] = *reinterpret_cast<const float*>(inputPtr + i * stride);
+				}
+
+				const tinygltf::Accessor &outputAccessor = model.accessors[sampler.output];
+				const tinygltf::BufferView &outputBufferView = model.bufferViews[outputAccessor.bufferView];
+				const tinygltf::Buffer &outputBuffer = model.buffers[outputBufferView.buffer];
+
+				assert(outputAccessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT);
+
+				const unsigned char *outputPtr = &outputBuffer.data[outputBufferView.byteOffset + outputAccessor.byteOffset];
+
+				// Output values
+				samplerObject.output.resize(outputAccessor.count);
+				for (size_t i = 0; i < outputAccessor.count; ++i) {
+					if (outputAccessor.type == TINYGLTF_TYPE_VEC3) {
+						memcpy(&samplerObject.output[i], outputPtr + i * 3 * sizeof(float), 3 * sizeof(float));
+					} else if (outputAccessor.type == TINYGLTF_TYPE_VEC4) {
+						memcpy(&samplerObject.output[i], outputPtr + i * 4 * sizeof(float), 4 * sizeof(float));
+					} else {
+						std::cout << "Unsupport accessor type ..." << std::endl;
+					}
+				}
+
+				animationObject.samplers.push_back(samplerObject);
+			}
+
+			animationObjects.push_back(animationObject);
+		}
+		return animationObjects;
+	}
+
+	void updateAnimation(const tinygltf::Model &model, const tinygltf::Animation &anim, const AnimationObject &animationObject,
+		float time, std::vector<glm::mat4> &nodeTransforms) {
+
+		// The root joint (the hips). The jogging clip moves and turns the hips around the
+		// recording studio ("root motion"). We take that out below, so the character jogs
+		// on the spot, facing +Z, and main() moves and turns it along its own path.
+		int rootJoint = model.skins[0].joints[0];
+
+		// There are many channels so we have to accumulate the transforms
+		for (const auto &channel : anim.channels) {
+
+			int targetNodeIndex = channel.target_node;
+			const auto &sampler = anim.samplers[channel.sampler];
+
+			// Access output (value) data for the channel
+			const tinygltf::Accessor &outputAccessor = model.accessors[sampler.output];
+			const tinygltf::BufferView &outputBufferView = model.bufferViews[outputAccessor.bufferView];
+			const tinygltf::Buffer &outputBuffer = model.buffers[outputBufferView.buffer];
+
+			// Calculate current animation time (wrap if necessary)
+			const std::vector<float> &times = animationObject.samplers[channel.sampler].input;
+			float animationTime = fmod(time, times.back());
+
+			// Find the keyframe for the current animation time
+			int keyframeIndex = 0;
+			if (times.size() >= 2 && animationTime >= times[0]) {
+				keyframeIndex = findKeyframeIndex(times, animationTime);
+			}
+			int nextKeyframeIndex = (keyframeIndex + 1 < (int)times.size()) ? keyframeIndex + 1 : keyframeIndex;
+
+			const unsigned char *outputPtr = &outputBuffer.data[outputBufferView.byteOffset + outputAccessor.byteOffset];
+
+			// Interpolation factor t between the two keyframes
+			float t = 0.0f;
+			float dt = times[nextKeyframeIndex] - times[keyframeIndex];
+			if (dt > 0.0f) {
+				t = glm::clamp((animationTime - times[keyframeIndex]) / dt, 0.0f, 1.0f);
+			}
+
+			if (channel.target_path == "translation") {
+				glm::vec3 translation0, translation1;
+				memcpy(&translation0, outputPtr + keyframeIndex * 3 * sizeof(float), 3 * sizeof(float));
+				memcpy(&translation1, outputPtr + nextKeyframeIndex * 3 * sizeof(float), 3 * sizeof(float));
+				glm::vec3 translation = glm::mix(translation0, translation1, t);
+
+				// In place: keep only the up/down bounce of the hips
+				if (targetNodeIndex == rootJoint) {
+					translation.x = 0.0f;
+					translation.z = 0.0f;
+				}
+				nodeTransforms[targetNodeIndex] = glm::translate(nodeTransforms[targetNodeIndex], translation);
+			} else if (channel.target_path == "rotation") {
+				glm::quat rotation0, rotation1;
+				memcpy(&rotation0, outputPtr + keyframeIndex * 4 * sizeof(float), 4 * sizeof(float));
+				memcpy(&rotation1, outputPtr + nextKeyframeIndex * 4 * sizeof(float), 4 * sizeof(float));
+				glm::quat rotation = glm::normalize(glm::slerp(rotation0, rotation1, t));
+
+				// In place: remove the heading (the turn about the vertical axis) of the hips.
+				// The hips' forward axis (local +Z) is turned by the rotation; its angle in the
+				// ground plane is the heading, so turning back by that angle makes it face +Z.
+				if (targetNodeIndex == rootJoint) {
+					glm::vec3 forward = glm::mat3_cast(rotation) * glm::vec3(0.0f, 0.0f, 1.0f);
+					float heading = atan2(forward.x, forward.z);
+					rotation = glm::angleAxis(-heading, glm::vec3(0.0f, 1.0f, 0.0f)) * rotation;
+				}
+				nodeTransforms[targetNodeIndex] *= glm::mat4_cast(rotation);
+			} else if (channel.target_path == "scale") {
+				glm::vec3 scale0, scale1;
+				memcpy(&scale0, outputPtr + keyframeIndex * 3 * sizeof(float), 3 * sizeof(float));
+				memcpy(&scale1, outputPtr + nextKeyframeIndex * 3 * sizeof(float), 3 * sizeof(float));
+				glm::vec3 scale = glm::mix(scale0, scale1, t);
+				nodeTransforms[targetNodeIndex] = glm::scale(nodeTransforms[targetNodeIndex], scale);
+			}
+		}
+	}
+
+	void updateSkinning(const std::vector<glm::mat4> &nodeTransforms) {
+		// For each skin, update the joint matrices based on the current node transforms
+		for (size_t i = 0; i < skinObjects.size(); ++i) {
+			const tinygltf::Skin &skin = model.skins[i];
+			for (size_t j = 0; j < skin.joints.size(); ++j) {
+				skinObjects[i].globalJointTransforms[j] = nodeTransforms[skin.joints[j]];
+				skinObjects[i].jointMatrices[j] = skinObjects[i].globalJointTransforms[j] * skinObjects[i].inverseBindMatrices[j];
+			}
+		}
+	}
+
+	void update(float time) {
+		if (model.animations.size() > 0 && model.skins.size() > 0) {
+			// The first animation is the jogging clip
+			const tinygltf::Animation &animation = model.animations[0];
+			const AnimationObject &animationObject = animationObjects[0];
+			const tinygltf::Skin &skin = model.skins[0];
+
+			// Local transforms of all nodes at this time
+			std::vector<glm::mat4> nodeTransforms(model.nodes.size(), glm::mat4(1.0f));
+			updateAnimation(model, animation, animationObject, time, nodeTransforms);
+
+			// Global transforms of all nodes, starting from the root joint
+			int rootNodeIndex = skin.joints[0];
+			std::vector<glm::mat4> globalNodeTransforms(model.nodes.size(), glm::mat4(1.0f));
+			computeGlobalNodeTransform(model, nodeTransforms, rootNodeIndex, glm::mat4(1.0f), globalNodeTransforms);
+
+			// Joint matrices for skinning
+			updateSkinning(globalNodeTransforms);
+		}
+	}
+
+	bool loadModel(tinygltf::Model &model, const char *filename) {
+		tinygltf::TinyGLTF loader;
+		std::string err;
+		std::string warn;
+
+		bool res = loader.LoadASCIIFromFile(&model, &err, &warn, filename);
+		if (!warn.empty()) {
+			std::cout << "WARN: " << warn << std::endl;
+		}
+
+		if (!err.empty()) {
+			std::cout << "ERR: " << err << std::endl;
+		}
+
+		if (!res)
+			std::cout << "Failed to load glTF: " << filename << std::endl;
+		else
+			std::cout << "Loaded glTF: " << filename << std::endl;
+
+		return res;
+	}
+
+	void initialize(GLuint program, GLuint texture, glm::vec3 botColor) {
+		programID = program;
+		textureID = texture;
+		color = botColor;
+		modelMatrix = glm::mat4(1.0f);
+
+		if (!loadModel(model, "../src/model/bot/bot.gltf")) {
+			return;
+		}
+
+		// Prepare buffers for rendering
+		primitiveObjects = bindModel(model);
+
+		// Prepare joint matrices
+		skinObjects = prepareSkinning(model);
+
+		// Prepare animation data
+		animationObjects = prepareAnimation(model);
+
+		// Get a handle for GLSL variables
+		modelMatrixID = glGetUniformLocation(programID, "M");
+		jointMatricesID = glGetUniformLocation(programID, "jointMatrices");
+		tintID = glGetUniformLocation(programID, "tint");
+	}
+
+	void bindMesh(std::vector<PrimitiveObject> &primitiveObjects, tinygltf::Model &model, tinygltf::Mesh &mesh) {
+
+		std::map<int, GLuint> vbos;
+		for (size_t i = 0; i < model.bufferViews.size(); ++i) {
+			const tinygltf::BufferView &bufferView = model.bufferViews[i];
+
+			int target = bufferView.target;
+
+			if (bufferView.target == 0) {
+				// The bufferView with target == 0 holds the inverse bind matrices,
+				// which are read on the CPU (prepareSkinning), not drawn
+				continue;
+			}
+
+			const tinygltf::Buffer &buffer = model.buffers[bufferView.buffer];
+			GLuint vbo;
+			glGenBuffers(1, &vbo);
+			glBindBuffer(target, vbo);
+			glBufferData(target, bufferView.byteLength, &buffer.data.at(0) + bufferView.byteOffset, GL_STATIC_DRAW);
+
+			vbos[(int)i] = vbo;
+		}
+
+		// Each mesh can contain several primitives (or parts), each we need to
+		// bind to an OpenGL vertex array object
+		for (size_t i = 0; i < mesh.primitives.size(); ++i) {
+
+			tinygltf::Primitive primitive = mesh.primitives[i];
+
+			GLuint vao;
+			glGenVertexArrays(1, &vao);
+			glBindVertexArray(vao);
+
+			for (auto &attrib : primitive.attributes) {
+				tinygltf::Accessor accessor = model.accessors[attrib.second];
+				int byteStride = accessor.ByteStride(model.bufferViews[accessor.bufferView]);
+				glBindBuffer(GL_ARRAY_BUFFER, vbos[accessor.bufferView]);
+
+				int size = 1;
+				if (accessor.type != TINYGLTF_TYPE_SCALAR) {
+					size = accessor.type;
+				}
+
+				int vaa = -1;
+				if (attrib.first.compare("POSITION") == 0) vaa = 0;
+				if (attrib.first.compare("NORMAL") == 0) vaa = 1;
+				if (attrib.first.compare("TEXCOORD_0") == 0) vaa = 2;
+				if (attrib.first.compare("JOINTS_0") == 0) vaa = 3;
+				if (attrib.first.compare("WEIGHTS_0") == 0) vaa = 4;
+				if (vaa > -1) {
+					glEnableVertexAttribArray(vaa);
+					glVertexAttribPointer(vaa, size, accessor.componentType,
+										accessor.normalized ? GL_TRUE : GL_FALSE,
+										byteStride, BUFFER_OFFSET(accessor.byteOffset));
+				} else {
+					std::cout << "vaa missing: " << attrib.first << std::endl;
+				}
+			}
+
+			// Record VAO for later use
+			PrimitiveObject primitiveObject;
+			primitiveObject.vao = vao;
+			primitiveObject.vbos = vbos;
+			primitiveObjects.push_back(primitiveObject);
+
+			glBindVertexArray(0);
+		}
+	}
+
+	void bindModelNodes(std::vector<PrimitiveObject> &primitiveObjects, tinygltf::Model &model, tinygltf::Node &node) {
+		// Bind buffers for the current mesh at the node
+		if ((node.mesh >= 0) && (node.mesh < (int)model.meshes.size())) {
+			bindMesh(primitiveObjects, model, model.meshes[node.mesh]);
+		}
+
+		// Recursive into children nodes
+		for (size_t i = 0; i < node.children.size(); i++) {
+			assert((node.children[i] >= 0) && (node.children[i] < (int)model.nodes.size()));
+			bindModelNodes(primitiveObjects, model, model.nodes[node.children[i]]);
+		}
+	}
+
+	std::vector<PrimitiveObject> bindModel(tinygltf::Model &model) {
+		std::vector<PrimitiveObject> primitiveObjects;
+
+		const tinygltf::Scene &scene = model.scenes[model.defaultScene];
+		for (size_t i = 0; i < scene.nodes.size(); ++i) {
+			assert((scene.nodes[i] >= 0) && (scene.nodes[i] < (int)model.nodes.size()));
+			bindModelNodes(primitiveObjects, model, model.nodes[scene.nodes[i]]);
+		}
+
+		return primitiveObjects;
+	}
+
+	void drawMesh(const std::vector<PrimitiveObject> &primitiveObjects, tinygltf::Model &model, tinygltf::Mesh &mesh) {
+		for (size_t i = 0; i < mesh.primitives.size(); ++i)
+		{
+			GLuint vao = primitiveObjects[i].vao;
+			std::map<int, GLuint> vbos = primitiveObjects[i].vbos;
+
+			glBindVertexArray(vao);
+
+			tinygltf::Primitive primitive = mesh.primitives[i];
+			tinygltf::Accessor indexAccessor = model.accessors[primitive.indices];
+
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vbos.at(indexAccessor.bufferView));
+
+			glDrawElements(primitive.mode, (GLsizei)indexAccessor.count, indexAccessor.componentType,
+						BUFFER_OFFSET(indexAccessor.byteOffset));
+
+			glBindVertexArray(0);
+		}
+	}
+
+	void drawModelNodes(const std::vector<PrimitiveObject>& primitiveObjects, tinygltf::Model &model, tinygltf::Node &node) {
+		// Draw the mesh at the node, and recursively do so for children nodes
+		if ((node.mesh >= 0) && (node.mesh < (int)model.meshes.size())) {
+			drawMesh(primitiveObjects, model, model.meshes[node.mesh]);
+		}
+		for (size_t i = 0; i < node.children.size(); i++) {
+			drawModelNodes(primitiveObjects, model, model.nodes[node.children[i]]);
+		}
+	}
+
+	void drawModel(const std::vector<PrimitiveObject>& primitiveObjects, tinygltf::Model &model) {
+		// Draw all nodes
+		const tinygltf::Scene &scene = model.scenes[model.defaultScene];
+		for (size_t i = 0; i < scene.nodes.size(); ++i) {
+			drawModelNodes(primitiveObjects, model, model.nodes[scene.nodes[i]]);
+		}
+	}
+
+	void render(glm::mat4 vp, GLuint shadowTexture) {
+		if (primitiveObjects.empty()) return;	// model failed to load
+
+		glUseProgram(programID);
+
+		// Same lighting, shadow and fog uniforms as the rooms, plus the model matrix and colour
+		setSceneUniforms(programID, vp, shadowTexture);
+		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
+		glUniform3fv(tintID, 1, &color[0]);
+		glActiveTexture(GL_TEXTURE1);
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glActiveTexture(GL_TEXTURE0);
+
+		// Set joint matrices for skinning
+		if (!skinObjects.empty() && !skinObjects[0].jointMatrices.empty()) {
+			glUniformMatrix4fv(jointMatricesID, (GLsizei)skinObjects[0].jointMatrices.size(), GL_FALSE,
+				glm::value_ptr(skinObjects[0].jointMatrices[0]));
+		}
+
+		// Draw the GLTF model
+		drawModel(primitiveObjects, model);
+	}
+
+	void cleanup() {
+		// The VBOs are shared by all primitives (bindMesh), so delete them once
+		if (!primitiveObjects.empty()) {
+			for (auto &vbo : primitiveObjects[0].vbos) glDeleteBuffers(1, &vbo.second);
+		}
+		for (size_t i = 0; i < primitiveObjects.size(); i++) glDeleteVertexArrays(1, &primitiveObjects[i].vao);
+	}
+};
+
+// ---------------------------------------------------------------------------
+// The jogger's path: laps around the home room, through the centres of the
+// eight rooms around it. The centre lines between doorways are always free
+// (generateRoom keeps objects in the corners), so it never runs into anything.
+// Positions are in world-grid coordinates (room (0, 0) of the world at the origin).
+// ---------------------------------------------------------------------------
+// Size of the skinned bot in its own units (measured from the posed mesh): about 60 tall,
+// with the feet at y = 34 rather than 0. So it is moved down by 34 and scaled by 3 (~180 tall,
+// a person in Cornell box cm).
+const float botFootHeight = 34.0f;
+const float botScale = 3.0f;
+const float botPlayback = 4.0f;		// animation speed (the clip's time runs slowly, so play it 4x)
+// Running speed that matches the clip, so the feet do not slide: the hips of the original
+// clip travel ~15.2 units per clip second, times playback speed, times our scale.
+const float botSpeed = 15.2f * botPlayback * botScale;	// ~180 units per second, one lap in ~25 s
+const float botStartDistance = 260.0f;	// start at the left doorway of room (0, 1), the room the camera starts in
+const float botTurnSpeed = 360.0f;		// degrees per second when turning at a corner
+const glm::vec3 botColor(0.8f, 0.8f, 0.85f);
+
+// Position along the lap after 'distance' units, and the direction of travel there
+static glm::vec3 jogPath(float distance, glm::vec3 &direction) {
+	float s = roomSize;	// corners at the centres of rooms (-1, 1), (1, 1), (1, -1), (-1, -1)
+	const glm::vec3 corners[4] = {
+		glm::vec3(-s, 0.0f, s), glm::vec3(s, 0.0f, s), glm::vec3(s, 0.0f, -s), glm::vec3(-s, 0.0f, -s)
+	};
+	float side = 2.0f * s;
+	distance = fmod(distance, 4.0f * side);		// one lap is four sides
+
+	int k = (int)(distance / side);				// which side we are on
+	float t = (distance - k * side) / side;		// how far along it, 0..1
+	glm::vec3 a = corners[k];
+	glm::vec3 b = corners[(k + 1) % 4];
+	direction = glm::normalize(b - a);
+	return glm::mix(a, b, t);
+}
+
 // The rooms currently drawn (9 x 9 around the camera's room)
 static std::vector<RoomInfo> rooms;
+
+// ---------------------------------------------------------------------------
+// Shadow map tiles. The rooms and objects never move, so the 25 shadow maps
+// are only all redrawn when the grid of rooms changes. Every frame, only the
+// tiles of the rooms the character is in are redrawn.
+// ---------------------------------------------------------------------------
+static bool redrawAllShadows = true;	// set when the world is regenerated
+
+// Renders the depth of one room's light into its tile of the atlas (the shadow FBO must be bound)
+static void renderShadowTile(int tx, int tz, Room &room, InstancedMesh &blocks, InstancedMesh &spheres, MyBot &bot) {
+	// Draw into this tile only. Geometry outside the light's frustum is clipped before
+	// the viewport transform, so nothing spills into the neighbouring tiles. The scissor
+	// test limits the clear to this tile as well.
+	glViewport(tx * shadowTileSize, tz * shadowTileSize, shadowTileSize, shadowTileSize);
+	glScissor(tx * shadowTileSize, tz * shadowTileSize, shadowTileSize, shadowTileSize);
+	glEnable(GL_SCISSOR_TEST);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+
+	glm::mat4 lightSpaceMatrix = lightSpaceMatrices[tz * shadowRooms + tx];
+
+	// Only this room's shell is needed: the walls of the other rooms are outside it, so
+	// they cannot cast shadows inside it. The objects are cheap (one instanced draw each).
+	// Texture 0: the shadow map must not be bound while it is being written.
+	std::vector<RoomInfo> shadowRoom(1);
+	shadowRoom[0].offset = glm::vec3((tx - shadowRadius) * roomSize, 0.0f, (tz - shadowRadius) * roomSize);
+	shadowRoom[0].leftColor = shadowRoom[0].rightColor = glm::vec3(1.0f);
+	room.render(lightSpaceMatrix, 0, shadowRoom);
+	blocks.render(lightSpaceMatrix, 0);
+	spheres.render(lightSpaceMatrix, 0);
+	bot.render(lightSpaceMatrix, 0);
+}
+
+// Marks the tiles of the rooms that the character (a square of +-radius around its
+// position) is touching. Usually one room, two while it runs through a doorway.
+static void markCharacterTiles(glm::vec3 position, float radius, bool redraw[]) {
+	for (int corner = 0; corner < 4; corner++) {
+		float x = position.x + ((corner & 1) ? radius : -radius);
+		float z = position.z + ((corner & 2) ? radius : -radius);
+		int tx = (int)floor(x / roomSize + 0.5f) + shadowRadius;
+		int tz = (int)floor(z / roomSize + 0.5f) + shadowRadius;
+		if (tx >= 0 && tx < shadowRooms && tz >= 0 && tz < shadowRooms)
+			redraw[tz * shadowRooms + tx] = true;
+	}
+}
 
 // Fills in one room's wall colours, blocks and sphere from its world grid coordinates
 // (gx, gz). 'offset' is where the room is drawn, relative to the origin room.
@@ -750,6 +1378,7 @@ static void generateWorld(InstancedMesh &blocks, InstancedMesh &spheres) {
 
 	blocks.updateInstances();
 	spheres.updateInstances();
+	redrawAllShadows = true;	// the rooms around the camera are different now
 }
 
 // Keyboard movement is read every frame (not in key_callback) so that it is
@@ -816,8 +1445,8 @@ int main(void)
 		return -1;
 	}
 
-	// Prepare shadow map size for shadow mapping. Usually this is the size of the window itself, but on some platforms like Mac this can be 2x the size of the window. Use glfwGetFramebufferSize to get the shadow map size properly.
-    glfwGetFramebufferSize(window, &shadowMapWidth, &shadowMapHeight);
+	// Size of the window's framebuffer. Usually this is the size of the window itself, but on some platforms like Mac it can be 2x the size of the window.
+    glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
 
 	// Background (the same colour as the fog)
 	glClearColor(backgroundColor.r, backgroundColor.g, backgroundColor.b, 0.0f);
@@ -828,7 +1457,8 @@ int main(void)
 	// Shaders: room shells and instanced objects share the fragment shader
 	GLuint roomProgramID = LoadShadersFromFile("../src/shader/room.vert", "../src/shader/room.frag");
 	GLuint objectProgramID = LoadShadersFromFile("../src/shader/object.vert", "../src/shader/room.frag");
-	if (roomProgramID == 0 || objectProgramID == 0)
+	GLuint botProgramID = LoadShadersFromFile("../src/shader/bot.vert", "../src/shader/room.frag");
+	if (roomProgramID == 0 || objectProgramID == 0 || botProgramID == 0)
 	{
 		std::cerr << "Failed to load shaders." << std::endl;
 	}
@@ -851,20 +1481,36 @@ int main(void)
 
 	generateWorld(blocks, spheres);
 
-	// The shadow pass only needs the room the camera is in
-	std::vector<RoomInfo> cameraRoom(1);
-	cameraRoom[0].offset = glm::vec3(0.0f);
-	cameraRoom[0].leftColor = cameraRoom[0].rightColor = glm::vec3(1.0f);
+	// The jogging character (Lab 4)
+	MyBot bot;
+	bot.initialize(botProgramID, plasterTexture, botColor);
+	float botYaw = 0.0f;			// the way the character faces (degrees about Y, 0 = +Z)
+	bool botYawSet = false;
+	glm::vec3 lastBotPosition(0.0f);
+	const float botRadius = 60.0f;	// half the width of a square around the character (arms included)
 
-	// Shadow map: a framebuffer object (FBO) whose only attachment is a depth texture.
-	// Rendering the scene from the light into it stores, per texel, the depth of the
-	// surface closest to the light.
+	// Light-space matrix of every tile. A tile always belongs to the same room relative to
+	// the camera's room, so these never change.
+	glm::mat4 lightProjection = glm::perspective(glm::radians(depthFoV), 1.0f, depthNear, depthFar);	// square tiles
+	for (int tz = 0; tz < shadowRooms; tz++) {
+		for (int tx = 0; tx < shadowRooms; tx++) {
+			// Tile (tx, tz) belongs to the room at (tx - r, tz - r) relative to the camera's room
+			glm::vec3 lightPosition((tx - shadowRadius) * roomSize, lightHeight, (tz - shadowRadius) * roomSize);
+			// The light looks straight down; lightUp (0,0,1) is any vector not parallel to that direction.
+			glm::mat4 lightView = glm::lookAt(lightPosition, lightPosition + glm::vec3(0, -1, 0), lightUp);
+			lightSpaceMatrices[tz * shadowRooms + tx] = lightProjection * lightView;
+		}
+	}
+
+	// Shadow map atlas: a framebuffer object (FBO) whose only attachment is a depth texture.
+	// Rendering the scene from a light into it stores, per texel, the depth of the surface
+	// closest to that light. Each room near the camera renders into its own tile.
 	GLuint depthFBO, depthTexture;
 	glGenFramebuffers(1, &depthFBO);
 	glBindFramebuffer(GL_FRAMEBUFFER, depthFBO);
 	glGenTextures(1, &depthTexture);
 	glBindTexture(GL_TEXTURE_2D, depthTexture);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, shadowMapWidth, shadowMapHeight, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, shadowAtlasSize, shadowAtlasSize, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	// Outside the shadow map counts as "farthest depth" (= lit)
@@ -883,6 +1529,7 @@ int main(void)
 	double lastTime = glfwGetTime();
 	float fpsTime = 0.0f;
 	unsigned long frames = 0;
+	float botTime = 0.0f;	// how long the character has been jogging
 
 	// Camera setup
     glm::mat4 viewMatrix, projectionMatrix;
@@ -919,31 +1566,59 @@ int main(void)
 			generateWorld(blocks, spheres);
 		}
 
-		// ---- Pass 1: render depth from the light into the shadow map ----
-		// The light looks straight down; lightUp (0,0,1) is any vector not parallel to that direction.
-		glm::mat4 lightView = glm::lookAt(lightPosition, lightPosition + glm::vec3(0, -1, 0), lightUp);
-		glm::mat4 lightProjection = glm::perspective(glm::radians(depthFoV), (float)shadowMapWidth / shadowMapHeight, depthNear, depthFar);
-		glm::mat4 lightSpaceMatrix = lightProjection * lightView;
+		// ---- Animate the character ----
+		// Skeletal animation (the jogging clip), and object movement along the lap
+		botTime += deltaTime;
+		bot.update(botTime * botPlayback);
+		glm::vec3 botDirection;
+		glm::vec3 botPosition = jogPath(botStartDistance + botSpeed * botTime, botDirection);
+
+		// Turn smoothly towards the direction of travel (instead of snapping 90 degrees at corners)
+		float targetYaw = glm::degrees(atan2(botDirection.x, botDirection.z));
+		if (!botYawSet) { botYaw = targetYaw; botYawSet = true; }
+		float turn = targetYaw - botYaw;
+		while (turn > 180.0f) turn -= 360.0f;	// turn the short way round
+		while (turn < -180.0f) turn += 360.0f;
+		float maxTurn = botTurnSpeed * deltaTime;
+		botYaw += glm::clamp(turn, -maxTurn, maxTurn);
+
+		// The path is in world-grid coordinates; move it into the floating-origin coordinates
+		botPosition -= glm::vec3(originRoomX * roomSize, 0.0f, originRoomZ * roomSize);
+		bot.modelMatrix = glm::translate(glm::mat4(1.0f), botPosition);
+		bot.modelMatrix = glm::rotate(bot.modelMatrix, glm::radians(botYaw), glm::vec3(0.0f, 1.0f, 0.0f));
+		bot.modelMatrix = glm::scale(bot.modelMatrix, glm::vec3(botScale));
+		bot.modelMatrix = glm::translate(bot.modelMatrix, glm::vec3(0.0f, -botFootHeight, 0.0f));	// feet on the floor
+
+		// ---- Pass 1: render depth from the nearby rooms' lights into their tiles of the atlas ----
+		// All tiles after the world changed; otherwise only the tiles of the rooms the
+		// character is in now (its new shadow) and was in last frame (to erase the old one).
+		bool redrawTile[numShadowMaps];
+		for (int i = 0; i < numShadowMaps; i++) redrawTile[i] = redrawAllShadows;
+		markCharacterTiles(botPosition, botRadius, redrawTile);
+		markCharacterTiles(lastBotPosition, botRadius, redrawTile);
+		redrawAllShadows = false;
+		lastBotPosition = botPosition;
 
 		glBindFramebuffer(GL_FRAMEBUFFER, depthFBO);
-		glViewport(0, 0, shadowMapWidth, shadowMapHeight);
-		glClear(GL_DEPTH_BUFFER_BIT);
-		// texture 0: the shadow map must not be bound while it is being written
-		room.render(lightSpaceMatrix, lightSpaceMatrix, 0, cameraRoom);
-		blocks.render(lightSpaceMatrix, lightSpaceMatrix, 0);
-		spheres.render(lightSpaceMatrix, lightSpaceMatrix, 0);
+		for (int tz = 0; tz < shadowRooms; tz++) {
+			for (int tx = 0; tx < shadowRooms; tx++) {
+				if (redrawTile[tz * shadowRooms + tx])
+					renderShadowTile(tx, tz, room, blocks, spheres, bot);
+			}
+		}
 
-		// ---- Pass 2: render the scene from the camera, using the shadow map ----
+		// ---- Pass 2: render the scene from the camera, using the shadow maps ----
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		glViewport(0, 0, shadowMapWidth, shadowMapHeight);	// shadow map size == window framebuffer size
+		glViewport(0, 0, framebufferWidth, framebufferHeight);
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 		viewMatrix = glm::lookAt(cameraPosition, cameraPosition + getCameraFront(), up);
 		glm::mat4 vp = projectionMatrix * viewMatrix;
 
-		room.render(vp, lightSpaceMatrix, depthTexture, rooms);
-		blocks.render(vp, lightSpaceMatrix, depthTexture);
-		spheres.render(vp, lightSpaceMatrix, depthTexture);
+		room.render(vp, depthTexture, rooms);
+		blocks.render(vp, depthTexture);
+		spheres.render(vp, depthTexture);
+		bot.render(vp, depthTexture);
 
 		// FPS (and the room the camera is in) in the window title, updated every 2 seconds
 		fpsTime += deltaTime;
@@ -974,10 +1649,12 @@ int main(void)
 	room.cleanup();
 	blocks.cleanup();
 	spheres.cleanup();
+	bot.cleanup();
 	glDeleteTextures(1, &floorTexture);
 	glDeleteTextures(1, &plasterTexture);
 	glDeleteProgram(roomProgramID);
 	glDeleteProgram(objectProgramID);
+	glDeleteProgram(botProgramID);
 	glDeleteFramebuffers(1, &depthFBO);
 	glDeleteTextures(1, &depthTexture);
 

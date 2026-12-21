@@ -14,8 +14,11 @@ out vec3 finalColor;
 uniform float roomSize;          // rooms are centred on multiples of roomSize in x and z
 uniform float lightHeight;       // every room has its light at this height, above its centre
 uniform vec3 lightIntensity;
-uniform mat4 lightSpaceMatrix;   // light projection * light view (same matrix as the shadow pass)
-uniform sampler2D shadowMap;     // depth rendered from the light, values in [0, 1]
+// Shadow maps of the (2 * shadowRadius + 1)^2 rooms around the camera, as tiles of one big
+// depth texture (an atlas). Tile (x, z) holds the room at roomIndex (x - r, z - r).
+uniform int shadowRadius;
+uniform mat4 lightSpaceMatrices[25];  // per room: light projection * light view (size must match numShadowMaps in main.cpp)
+uniform sampler2D shadowMap;     // the atlas: depth rendered from each room's light, values in [0, 1]
 uniform sampler2D textureSampler; // surface texture (floor tiles or wall plaster)
 uniform vec3 cameraPosition;
 uniform float fogDensity;        // 0 turns the fog off
@@ -23,8 +26,15 @@ uniform vec3 fogColor;           // same as the background colour, so far rooms 
 
 // Returns 1.0 when lit, 0.2 when in shadow (the lab's darkening factor), averaged over a
 // 3x3 neighbourhood of shadow-map texels (percentage-closer filtering) to soften the edges.
-float shadowFactor(vec3 N, vec3 L)
+float shadowFactor(vec3 N, vec3 L, vec2 roomIndex)
 {
+	// Which tile of the atlas belongs to this room? Rooms further away have no shadow map.
+	int rooms = 2 * shadowRadius + 1;
+	vec2 tile = roomIndex + float(shadowRadius);
+	if (tile.x < 0.0 || tile.y < 0.0 || tile.x >= float(rooms) || tile.y >= float(rooms))
+		return 1.0;
+	mat4 lightSpaceMatrix = lightSpaceMatrices[int(tile.y) * rooms + int(tile.x)];
+
 	// Normal-offset bias: look the shadow up from a point pushed slightly off the surface
 	// (more at grazing angles). This removes self-shadowing "acne" on surfaces the light
 	// hits at a shallow angle, e.g. the walls, without detaching shadows from objects.
@@ -45,6 +55,11 @@ float shadowFactor(vec3 N, vec3 L)
 	// Outside the light's frustum: not covered by the shadow map, so lit
 	if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0)
 		return 1.0;
+
+	// Squeeze [0, 1] into this room's tile of the atlas. The PCF samples below never
+	// reach a neighbouring tile: the 90 degree light frustum covers +-500 units at the
+	// floor, but the room only spans +-280, so the room is well inside its tile.
+	c.xy = (tile + c.xy) / float(rooms);
 
 	vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
 	float sum = 0.0;
@@ -79,10 +94,9 @@ void main()
 	float cosTheta = max(dot(N, L), 0.0);
 	vec3 radiance = albedo / 3.14159 * lightIntensity * cosTheta / (dist * dist);
 
-	// The shadow map only covers the room the camera is in. Thanks to the floating origin
-	// (see main.cpp) that is always room (0, 0).
-	if (roomIndex == vec2(0.0))
-		radiance *= shadowFactor(N, L);
+	// Shadows from this room's own light (rooms near the camera only, see shadowFactor).
+	// Thanks to the floating origin (see main.cpp) the camera is always in room (0, 0).
+	radiance *= shadowFactor(N, L, roomIndex);
 
 	// Exposure, Reinhard tone mapping c = v / (1 + v), then gamma 2.2 for display
 	radiance *= 20.0;
