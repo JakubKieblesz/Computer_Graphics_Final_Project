@@ -1,5 +1,7 @@
 #version 330 core
 
+// Room shell: the same mesh is drawn for every room in the grid, moved by roomOffset.
+
 // Input
 layout(location = 0) in vec3 vertexPosition;
 layout(location = 1) in vec3 vertexColor;
@@ -12,19 +14,22 @@ out vec3 worldPosition;
 out vec3 worldNormal;
 out vec2 uv;
 
-uniform mat4 MVP;
+uniform mat4 VP;            // projection * view
+uniform vec3 roomOffset;    // where this room is (a multiple of the room size)
+uniform vec3 tint;          // per-room wall colour (white for the floor, ceiling, etc.)
 
 void main() {
-    // Transform vertex
-    gl_Position =  MVP * vec4(vertexPosition, 1);
-    
-    // Pass vertex color to the fragment shader
-    color = vertexColor;
-
-    // World-space geometry 
-    worldPosition = vertexPosition;
+    // The room is only moved (no rotation or scale), so the normal stays the same
+    worldPosition = vertexPosition + roomOffset;
     worldNormal = vertexNormal;
 
-    // Texture coordinates (as in Lab 2)
+    // Transform vertex
+    gl_Position = VP * vec4(worldPosition, 1);
+
+    // Pass vertex color to the fragment shader
+    color = vertexColor * tint;
+
+    // Texture coordinates (as in Lab 2). The room size is a whole number of texture
+    // tiles, so the texture still lines up between neighbouring rooms.
     uv = vertexUV;
 }

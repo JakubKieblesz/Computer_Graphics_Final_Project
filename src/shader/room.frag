@@ -1,7 +1,8 @@
 #version 330 core
 
-// Room shading: Lab 2 texture lookup + Lab 3 Lambertian point light, shadow mapping,
-// tone mapping and gamma.
+// Scene shading, used for both the room shells (room.vert) and the instanced objects
+// (object.vert): Lab 2 texture lookup + Lab 3 Lambertian point light, shadow mapping,
+// tone mapping and gamma, then distance fog.
 
 in vec3 color;
 in vec3 worldPosition;
@@ -10,11 +11,15 @@ in vec2 uv;
 
 out vec3 finalColor;
 
-uniform vec3 lightPosition;
+uniform float roomSize;          // rooms are centred on multiples of roomSize in x and z
+uniform float lightHeight;       // every room has its light at this height, above its centre
 uniform vec3 lightIntensity;
 uniform mat4 lightSpaceMatrix;   // light projection * light view (same matrix as the shadow pass)
 uniform sampler2D shadowMap;     // depth rendered from the light, values in [0, 1]
 uniform sampler2D textureSampler; // surface texture (floor tiles or wall plaster)
+uniform vec3 cameraPosition;
+uniform float fogDensity;        // 0 turns the fog off
+uniform vec3 fogColor;           // same as the background colour, so far rooms fade into it
 
 // Returns 1.0 when lit, 0.2 when in shadow (the lab's darkening factor), averaged over a
 // 3x3 neighbourhood of shadow-map texels (percentage-closer filtering) to soften the edges.
@@ -55,6 +60,14 @@ float shadowFactor(vec3 N, vec3 L)
 void main()
 {
 	vec3 N = normalize(worldNormal);
+
+	// Which room is this fragment in? Each room is lit only by its own ceiling light.
+	// The point is pushed 1 unit along the normal first, because a wall lies exactly on
+	// the border between two rooms: it belongs to the room it faces.
+	vec3 p = worldPosition + N;
+	vec2 roomIndex = floor(p.xz / roomSize + 0.5);
+	vec3 lightPosition = vec3(roomIndex.x * roomSize, lightHeight, roomIndex.y * roomSize);
+
 	vec3 L = lightPosition - worldPosition;
 	float dist = length(L);
 	L = L / dist;
@@ -66,10 +79,20 @@ void main()
 	float cosTheta = max(dot(N, L), 0.0);
 	vec3 radiance = albedo / 3.14159 * lightIntensity * cosTheta / (dist * dist);
 
-	radiance *= shadowFactor(N, L);
+	// The shadow map only covers the room the camera is in. Thanks to the floating origin
+	// (see main.cpp) that is always room (0, 0).
+	if (roomIndex == vec2(0.0))
+		radiance *= shadowFactor(N, L);
 
 	// Exposure, Reinhard tone mapping c = v / (1 + v), then gamma 2.2 for display
 	radiance *= 20.0;
 	radiance = radiance / (1.0 + radiance);
-	finalColor = pow(radiance, vec3(1.0 / 2.2));
+	vec3 displayColor = pow(radiance, vec3(1.0 / 2.2));
+
+	// Distance fog (exponential squared): f = exp(-(d * density)^2) is 1 near the camera and
+	// goes to 0 far away, where the colour becomes the background colour. This hides the edge
+	// of the grid of rooms, so new rooms never visibly "pop in".
+	float d = length(worldPosition - cameraPosition) * fogDensity;
+	float f = exp(-d * d);
+	finalColor = mix(fogColor, displayColor, f);
 }

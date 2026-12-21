@@ -22,11 +22,12 @@ cd build
 | Up / Down arrows | Look up / down |
 | Right mouse button + drag | Look around |
 | Left Shift (hold) | Move 3× faster |
-| R | Reset the camera |
+| R | Reset the camera (back to the home room) |
+| F | Toggle distance fog (shows the edge of the room grid) |
 | Space | Save the shadow map to `depth_light.png` |
 | Esc | Quit |
 
-The frame rate is shown in the window title.
+The window title shows the frame rate and the grid coordinates of the room the camera is in.
 
 ## Libraries
 
