@@ -150,7 +150,6 @@ static void saveDepthTexture(GLuint fbo, std::string filename) {
 
     std::vector<float> depth(width * height);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glReadBuffer(GL_DEPTH_COMPONENT);
     glReadPixels(0, 0, width, height, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -2410,8 +2409,7 @@ int main(void)
 	PathTracer tracer;
 	tracer.initialize(framebufferWidth / traceDivisor, framebufferHeight / traceDivisor);
 	float traceBlend = 0.0f;		// fades from 0 (OpenGL only) to 1 (path traced) and back
-	float botYaw = 0.0f;			// the way the character faces (degrees about Y, 0 = +Z)
-	bool botYawSet = false;
+	float botYaw = 90.0f;			// the way the character faces (degrees about Y, 0 = +Z); the lap starts towards +X
 	glm::vec3 lastBotPosition(0.0f);
 	const float botRadius = 60.0f;	// half the width of a square around the character (arms included)
 
@@ -2507,7 +2505,6 @@ int main(void)
 
 		// Turn smoothly towards the direction of travel (instead of snapping 90 degrees at corners)
 		float targetYaw = glm::degrees(atan2(botDirection.x, botDirection.z));
-		if (!botYawSet) { botYaw = targetYaw; botYawSet = true; }
 		float turn = targetYaw - botYaw;
 		while (turn > 180.0f) turn -= 360.0f;	// turn the short way round
 		while (turn < -180.0f) turn += 360.0f;
