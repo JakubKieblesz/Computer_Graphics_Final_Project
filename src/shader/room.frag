@@ -34,7 +34,6 @@ uniform sampler2D shadowMap;     // the atlas: depth rendered from each room's l
 uniform sampler2DArray patterns; // surface patterns (chessboard, bricks, wood, ...), one per layer
 uniform vec3 cameraPosition;
 uniform float fogDensity;        // 0 turns the fog off
-uniform vec3 fogColor;           // same as the background colour, so far rooms fade into it
 uniform int rasterOnly;          // 1 for the character, which the path tracer does not trace
 
 // Returns 1.0 when lit, 0.2 when in shadow (the lab's darkening factor), averaged over a

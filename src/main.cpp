@@ -38,6 +38,7 @@ const float roomSize = 560.0f;		// width and depth (x and z)
 const float roomHeight = 550.0f;
 const float doorWidth = 160.0f;
 const float doorHeight = 280.0f;
+const float wallThickness = 8.0f;		// each room's half of a wall: two rooms back to back make it 16 thick
 const float textureTileSize = 140.0f;	// world units covered by one copy of a texture (roomSize / 4)
 const int gridRadius = 4;				// rooms drawn around the camera's room: (2 * 4 + 1)^2 = 9 x 9 = 81
 
@@ -81,11 +82,9 @@ static glm::vec3 getCameraFront() {
 	return glm::normalize(front);
 }
 
-// Lighting. Every room has a white point light at its ceiling centre. (Lab 3's light was a
-// mix of 500/600/700 nm wavelengths, which is yellowish and made blue walls look grey.
-// This white light has about the same brightness on the floor as it.)
-// The light sits just below the light panel (at 549), like the area light of a real Cornell
-// box, so the ceiling only gets grazing light and the glowing panel stands out.
+// Lighting. Every room has a white point light (Lab 3's was yellowish) at its ceiling centre.
+// It sits just below the light panel (at 549), so the ceiling only gets grazing light and
+// the glowing panel stands out.
 static glm::vec3 lightIntensity(30000.0f, 30000.0f, 30000.0f);
 static float lightHeight = 545.0f;
 
@@ -141,11 +140,9 @@ static float depthFoV = 90.f;
 static float depthNear = 50.f;
 static float depthFar = 700.f;
 
-// Helper flag and function to save depth maps for debugging
+// Saves the shadow map atlas to a PNG image for debugging (Space key, from Lab 3)
 static bool saveDepth = false;
 
-// This function retrieves and stores the depth map of the default frame buffer
-// or a particular frame buffer (indicated by FBO ID) to a PNG image.
 static void saveDepthTexture(GLuint fbo, std::string filename) {
     int width = shadowAtlasSize;
     int height = shadowAtlasSize;
@@ -157,7 +154,7 @@ static void saveDepthTexture(GLuint fbo, std::string filename) {
     glReadPixels(0, 0, width, height, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    std::vector<unsigned char> img(width * height * 3);
+    std::vector<unsigned char> img(width * height * channels);
     for (int i = 0; i < width * height; ++i) img[3*i] = img[3*i+1] = img[3*i+2] = (unsigned char)(depth[i] * 255);
 
     stbi_write_png(filename.c_str(), width, height, channels, img.data(), width * channels);
@@ -170,7 +167,7 @@ static void saveDepthTexture(GLuint fbo, std::string filename) {
 // white, because the shader multiplies them with the surface colour:
 // albedo = color * pattern.
 // ---------------------------------------------------------------------------
-enum Pattern { PLASTER, CHESSBOARD, BRICKS, STRIPES, CHECKS, WOOD, numPatterns };
+enum Pattern { PLASTER, CHESSBOARD, BRICKS, STRIPES, CHECKS, WOOD, POLISHED, numPatterns };
 const int patternSize = 512;						// pixels per side of one pattern
 static std::vector<uint8_t> patternPixels;			// all the patterns, RGB (the path tracer reads these too)
 
@@ -189,10 +186,10 @@ static float blotches(const std::vector<float> &grid, int G, int x, int y) {
 // Colour (0..255) of pixel (x, y) of a pattern. 'soft' is the blotch value there.
 static glm::vec3 patternPixel(int pattern, int x, int y, float soft) {
 	const int N = patternSize;
+	bool lightSquare = (x / (N / 2) + y / (N / 2)) % 2 == 0;	// 2 x 2 squares
 
-	if (pattern == CHESSBOARD) {	// 2 x 2 squares: ivory and near-black, with a faint marble cloudiness
-		bool light = (x / (N / 2) + y / (N / 2)) % 2 == 0;
-		return light ? glm::vec3(240, 236, 222) + 12.0f * soft : glm::vec3(18, 17, 20) + 7.0f * soft;
+	if (pattern == CHESSBOARD) {	// ivory and near-black squares, with a faint marble cloudiness
+		return lightSquare ? glm::vec3(240, 236, 222) + 12.0f * soft : glm::vec3(18, 17, 20) + 7.0f * soft;
 	}
 	if (pattern == BRICKS) {		// 4 rows of 2 bricks, every other row moved by half a brick
 		int row = y / (N / 4);
@@ -205,9 +202,8 @@ static glm::vec3 patternPixel(int pattern, int x, int y, float soft) {
 		bool light = (x / (N / 4)) % 2 == 0;
 		return glm::vec3((light ? 240.0f : 165.0f) + 8.0f * soft);
 	}
-	if (pattern == CHECKS) {		// 2 x 2 squares in two shades, softer than the chessboard
-		bool light = (x / (N / 2) + y / (N / 2)) % 2 == 0;
-		return glm::vec3((light ? 240.0f : 165.0f) + 8.0f * soft);
+	if (pattern == CHECKS) {		// squares in two shades, softer than the chessboard
+		return glm::vec3((lightSquare ? 240.0f : 165.0f) + 8.0f * soft);
 	}
 	if (pattern == WOOD) {			// 4 planks with wavy grain lines
 		int plank = x / (N / 4), inPlank = x % (N / 4);
@@ -215,6 +211,7 @@ static glm::vec3 patternPixel(int pattern, int x, int y, float soft) {
 		float grain = sinf(inPlank * 0.35f + 6.0f * soft + plank * 2.0f);
 		return glm::vec3(205, 145, 90) * (0.88f + 0.05f * plank * (plank % 2) + 0.08f * grain);
 	}
+	if (pattern == POLISHED) return glm::vec3(240.0f);	// smooth, for mirror and glass
 	return glm::vec3(235.0f + 14.0f * soft);	// PLASTER: near white with soft blotches
 }
 
@@ -231,7 +228,8 @@ static GLuint createPatternTexture() {
 		for (int i = 0; i < G * G; i++) grid[i] = noise(rng);
 		for (int y = 0; y < N; y++) {
 			for (int x = 0; x < N; x++) {
-				glm::vec3 c = patternPixel(p, x, y, blotches(grid, G, x, y)) + 4.0f * noise(rng);	// + fine grain
+				glm::vec3 c = patternPixel(p, x, y, blotches(grid, G, x, y));
+				if (p != POLISHED) c += 4.0f * noise(rng);	// fine grain
 				c = glm::clamp(c, 1.0f, 255.0f);	// never 0: the path tracer divides by the colour
 				for (int k = 0; k < 3; k++)
 					patternPixels[((p * N + y) * N + x) * 3 + k] = (uint8_t)c[k];
@@ -273,7 +271,6 @@ static void setSceneUniforms(GLuint programID, glm::mat4 vp, GLuint shadowTextur
 	glUniform3fv(glGetUniformLocation(programID, "lightIntensity"), 1, &lightIntensity[0]);
 	glUniform3fv(glGetUniformLocation(programID, "cameraPosition"), 1, &cameraPosition[0]);
 	glUniform1f(glGetUniformLocation(programID, "fogDensity"), fogOn ? fogDensity : 0.0f);
-	glUniform3fv(glGetUniformLocation(programID, "fogColor"), 1, &backgroundColor[0]);
 	glUniform1f(glGetUniformLocation(programID, "textureTileSize"), textureTileSize);
 
 	// Shadow map atlas and the light matrix of every tile (texture unit 0)
@@ -349,6 +346,23 @@ static glm::mat4 blockMatrix(glm::vec3 position, glm::vec3 size, float angleDegr
 	return model;
 }
 
+// Texture coordinates from the position on a flat surface (planar mapping): floors, ceilings
+// and tops use (x, z), walls and sides use the horizontal direction along them and the height
+static glm::vec2 planarUV(glm::vec3 p, glm::vec3 normal) {
+	if (fabs(normal.y) > 0.5f) return glm::vec2(p.x, p.z);
+	if (fabs(normal.x) > 0.5f) return glm::vec2(p.z, p.y);
+	return glm::vec2(p.x, p.y);
+}
+
+// Adds the two triangles of the quad a-b-c-d, whose vertices start at index 'start'. They must
+// be counter-clockwise when seen from the side the normal points to, otherwise back-face
+// culling removes them. So we check the winding against the normal and flip it if needed.
+static void addQuadIndices(std::vector<GLuint> &indices, GLuint start, glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 normal) {
+	bool flip = glm::dot(glm::cross(b - a, c - a), normal) < 0.0f;
+	indices.push_back(start); indices.push_back(start + (flip ? 2 : 1)); indices.push_back(start + (flip ? 1 : 2));
+	indices.push_back(start); indices.push_back(start + (flip ? 3 : 2)); indices.push_back(start + (flip ? 2 : 3));
+}
+
 // ---------------------------------------------------------------------------
 // Room shell: floor, ceiling, four walls with doorways and the light panel.
 // One mesh is shared by all rooms; each room is drawn with its own offset and
@@ -389,39 +403,23 @@ struct Room {
 		color_buffer_data.push_back(color.g);
 		color_buffer_data.push_back(color.b);
 
-		// UVs come from the position (planar mapping): floors/ceilings use (x, z),
-		// walls use the horizontal direction along the wall and the height. Dividing by
-		// the tile size makes the texture repeat (GL_REPEAT) at the same size everywhere.
-		glm::vec2 uv;
-		if (fabs(normal.y) > 0.5f)      uv = glm::vec2(p.x, p.z);
-		else if (fabs(normal.x) > 0.5f) uv = glm::vec2(p.z, p.y);
-		else                            uv = glm::vec2(p.x, p.y);
-		uv /= textureTileSize;
+		// Dividing by the tile size makes the pattern repeat (GL_REPEAT) at the same size everywhere
+		glm::vec2 uv = planarUV(p, normal) / textureTileSize;
 		uv_buffer_data.push_back(uv.x);
 		uv_buffer_data.push_back(uv.y);
 	}
 
-	// Adds a quad a-b-c-d (two triangles). The triangles must be counter-clockwise
-	// when seen from the side the normal points to, otherwise back-face culling
-	// removes them. So we check the winding against the normal and flip if needed.
 	void addQuad(glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d, glm::vec3 normal, glm::vec3 color) {
 		GLuint start = (GLuint)(vertex_buffer_data.size() / 3);
 		addVertex(a, normal, color);
 		addVertex(b, normal, color);
 		addVertex(c, normal, color);
 		addVertex(d, normal, color);
-
-		glm::vec3 windingNormal = glm::cross(b - a, c - a);
-		if (glm::dot(windingNormal, normal) > 0.0f) {
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 1); index_buffer_data.push_back(start + 2);
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 2); index_buffer_data.push_back(start + 3);
-		} else {
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 2); index_buffer_data.push_back(start + 1);
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 3); index_buffer_data.push_back(start + 2);
-		}
+		addQuadIndices(index_buffer_data, start, a, b, c, normal);
 	}
 
-	// A wall with a doorway in the middle, made of three quads:
+	// A wall with a doorway in the middle, made of three quads, plus three more for the
+	// inside of the doorway (its two sides and its top), which show the wall's thickness:
 	//
 	//   +-------------------------+
 	//   |     |   lintel    |     |
@@ -442,10 +440,18 @@ struct Room {
 		addQuad(start + along * d1, start + along * roomSize, start + along * roomSize + h, start + along * d1 + h, normal, color);
 		// Lintel above the doorway
 		addQuad(start + along * d0 + dh, start + along * d1 + dh, start + along * d1 + h, start + along * d0 + h, normal, color);
+
+		// Inside of the doorway, from the wall back to the border with the next room
+		glm::vec3 a = start + along * d0, b = start + along * d1;
+		glm::vec3 back = -normal * wallThickness;
+		addQuad(a, a + back, a + back + dh, a + dh, along, color);
+		addQuad(b, b + back, b + back + dh, b + dh, -along, color);
+		addQuad(a + dh, b + dh, b + dh + back, a + dh + back, glm::vec3(0, -1, 0), color);
 	}
 
 	void buildGeometry() {
 		float s = roomSize / 2.0f;	// the room spans -s..s in x and z, 0..roomHeight in y
+		float w = s - wallThickness;	// where the walls are
 		float h = roomHeight;
 		glm::vec3 one(1.0f);		// the left/right walls get their colour from the per-room tint
 
@@ -463,14 +469,14 @@ struct Room {
 		lightEnd = (int)index_buffer_data.size();
 
 		// Back and front walls (always white)
-		addWallWithDoor(glm::vec3(-s, 0, -s), glm::vec3(1, 0, 0), glm::vec3(0, 0, 1), white);	// back wall (z = -s)
-		addWallWithDoor(glm::vec3(s, 0, s), glm::vec3(-1, 0, 0), glm::vec3(0, 0, -1), white);	// front wall (z = +s)
+		addWallWithDoor(glm::vec3(-s, 0, -w), glm::vec3(1, 0, 0), glm::vec3(0, 0, 1), white);	// back wall (z = -w)
+		addWallWithDoor(glm::vec3(s, 0, w), glm::vec3(-1, 0, 0), glm::vec3(0, 0, -1), white);	// front wall (z = +w)
 		whiteWallsEnd = (int)index_buffer_data.size();
 
 		// Left and right walls (coloured per room)
-		addWallWithDoor(glm::vec3(-s, 0, s), glm::vec3(0, 0, -1), glm::vec3(1, 0, 0), one);	// left wall (x = -s)
+		addWallWithDoor(glm::vec3(-w, 0, s), glm::vec3(0, 0, -1), glm::vec3(1, 0, 0), one);	// left wall (x = -w)
 		leftWallEnd = (int)index_buffer_data.size();
-		addWallWithDoor(glm::vec3(s, 0, -s), glm::vec3(0, 0, 1), glm::vec3(-1, 0, 0), one);	// right wall (x = +s)
+		addWallWithDoor(glm::vec3(w, 0, -s), glm::vec3(0, 0, 1), glm::vec3(-1, 0, 0), one);	// right wall (x = +w)
 	}
 
 	void initialize(GLuint program) {
@@ -621,31 +627,19 @@ struct InstancedMesh {
 		uv_buffer_data.push_back(uv.y);
 	}
 
-	// Texture coordinates of a point on the unit block: planar mapping, as for the room
-	static glm::vec2 blockUV(glm::vec3 p, glm::vec3 normal) {
-		if (fabs(normal.y) > 0.5f) return glm::vec2(p.x, p.z);
-		if (fabs(normal.x) > 0.5f) return glm::vec2(p.z, p.y);
-		return glm::vec2(p.x, p.y);
-	}
-
 	// Texture coordinates of a point on the unit sphere: the pattern goes 4 times around
 	// it (longitude) and 2 times from top to bottom (latitude)
 	static glm::vec2 sphereUV(float longitude, float latitude) {
 		return glm::vec2(4.0f * longitude / (2.0f * (float)M_PI), 2.0f * latitude / (float)M_PI);
 	}
 
-	// Quad with the winding fixed to match the normal (same idea as Room::addQuad)
 	void addQuad(glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d, glm::vec3 normal) {
 		GLuint start = (GLuint)(vertex_buffer_data.size() / 3);
-		addVertex(a, normal, blockUV(a, normal)); addVertex(b, normal, blockUV(b, normal));
-		addVertex(c, normal, blockUV(c, normal)); addVertex(d, normal, blockUV(d, normal));
-		if (glm::dot(glm::cross(b - a, c - a), normal) > 0.0f) {
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 1); index_buffer_data.push_back(start + 2);
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 2); index_buffer_data.push_back(start + 3);
-		} else {
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 2); index_buffer_data.push_back(start + 1);
-			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 3); index_buffer_data.push_back(start + 2);
-		}
+		addVertex(a, normal, planarUV(a, normal));
+		addVertex(b, normal, planarUV(b, normal));
+		addVertex(c, normal, planarUV(c, normal));
+		addVertex(d, normal, planarUV(d, normal));
+		addQuadIndices(index_buffer_data, start, a, b, c, normal);
 	}
 
 	// Unit block standing on the floor: x and z in [-0.5, 0.5], y in [0, 1].
@@ -823,9 +817,7 @@ struct MyBot {
 
 	// Animation
 	struct SamplerObject {
-		std::vector<float> input;
-		std::vector<glm::vec4> output;
-		int interpolation;
+		std::vector<float> input;	// keyframe times (the values are read from the glTF buffer in updateAnimation)
 	};
 	struct AnimationObject {
 		std::vector<SamplerObject> samplers;	// Animation data
@@ -967,26 +959,6 @@ struct MyBot {
 				int stride = inputAccessor.ByteStride(inputBufferView);
 				for (size_t i = 0; i < inputAccessor.count; ++i) {
 					samplerObject.input[i] = *reinterpret_cast<const float*>(inputPtr + i * stride);
-				}
-
-				const tinygltf::Accessor &outputAccessor = model.accessors[sampler.output];
-				const tinygltf::BufferView &outputBufferView = model.bufferViews[outputAccessor.bufferView];
-				const tinygltf::Buffer &outputBuffer = model.buffers[outputBufferView.buffer];
-
-				assert(outputAccessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT);
-
-				const unsigned char *outputPtr = &outputBuffer.data[outputBufferView.byteOffset + outputAccessor.byteOffset];
-
-				// Output values
-				samplerObject.output.resize(outputAccessor.count);
-				for (size_t i = 0; i < outputAccessor.count; ++i) {
-					if (outputAccessor.type == TINYGLTF_TYPE_VEC3) {
-						memcpy(&samplerObject.output[i], outputPtr + i * 3 * sizeof(float), 3 * sizeof(float));
-					} else if (outputAccessor.type == TINYGLTF_TYPE_VEC4) {
-						memcpy(&samplerObject.output[i], outputPtr + i * 4 * sizeof(float), 4 * sizeof(float));
-					} else {
-						std::cout << "Unsupport accessor type ..." << std::endl;
-					}
 				}
 
 				animationObject.samplers.push_back(samplerObject);
@@ -1405,8 +1377,8 @@ static void markCharacterTiles(glm::vec3 position, float radius, bool redraw[]) 
 // Returned as (rgb colour, pattern), the format of InstancedMesh::instanceColors.
 static glm::vec4 randomBlockLook(std::mt19937 &rng) {
 	int kind = rng() % 6;
-	if (kind == 0) return glm::vec4(mirrorColor, PLASTER);
-	if (kind == 1) return glm::vec4(glassColor, PLASTER);
+	if (kind == 0) return glm::vec4(mirrorColor, POLISHED);
+	if (kind == 1) return glm::vec4(glassColor, POLISHED);
 	if (kind == 2) return glm::vec4(orange, BRICKS);
 	if (kind == 3) return glm::vec4(white, CHECKS);
 	return glm::vec4(white, WOOD);
@@ -1427,7 +1399,7 @@ static void generateRoom(int gx, int gz, glm::vec3 offset, InstancedMesh &blocks
 		blocks.instanceModels.push_back(blockMatrix(offset + glm::vec3(92.5f, 0.0f, 111.0f), glm::vec3(166.0f, 165.0f, 166.0f), -16.7f));	// short block
 		blocks.instanceColors.push_back(glm::vec4(white, WOOD));
 		blocks.instanceModels.push_back(blockMatrix(offset + glm::vec3(-90.5f, 0.0f, -71.0f), glm::vec3(166.0f, 330.0f, 166.0f), 17.2f));	// tall block
-		blocks.instanceColors.push_back(glm::vec4(mirrorColor, PLASTER));
+		blocks.instanceColors.push_back(glm::vec4(mirrorColor, POLISHED));
 		return;
 	}
 
@@ -1474,8 +1446,8 @@ static void generateRoom(int gx, int gz, glm::vec3 offset, InstancedMesh &blocks
 			glm::vec3 color = sphereColors[rng() % numSphereColors];
 			spheres.instanceColors.push_back(glm::vec4(color, lookRng() % 2 ? STRIPES : CHESSBOARD));
 		}
-		else if (kind == 1) spheres.instanceColors.push_back(glm::vec4(mirrorColor, PLASTER));
-		else                spheres.instanceColors.push_back(glm::vec4(glassColor, PLASTER));
+		else if (kind == 1) spheres.instanceColors.push_back(glm::vec4(mirrorColor, POLISHED));
+		else                spheres.instanceColors.push_back(glm::vec4(glassColor, POLISHED));
 	}
 }
 
@@ -1794,6 +1766,7 @@ struct PostProcessing {
 static int traceDivisor = 2;			// trace at 1/2 of the window size in x and y (P key, sharper) or 1/3 (L key, about twice as fast)
 const float traceEpsilon = 0.05f;		// hits closer than this are ignored (the surface the ray starts on)
 const float traceClamp = 0.3f;			// most light one sample may add (removes rare "fireflies")
+const float glassShadow = 0.85f;		// light that gets straight through a glass block (each face reflects at least 4%)
 
 enum TraceMaterial { DIFFUSE, MIRROR, GLASS };	// smallpt's Refl_t { DIFF, SPEC, REFR }
 
@@ -1838,6 +1811,8 @@ struct TraceHit {
 	glm::vec2 uv;			// multiplies the colour of a diffuse surface by it
 	TraceMaterial material;
 	bool light;				// hit a ceiling light panel
+	bool block;				// hit a block
+	float clear;			// shadow rays only: the part of the light that got through glass blocks
 };
 
 // The material of an object, recognised by its colour. Mirror and glass get smallpt's
@@ -1932,8 +1907,7 @@ struct PathTracer {
 			sphere.material = traceMaterial(sphere.color);
 			traceRooms[roomAt(sphere.center)].spheres.push_back(sphere);
 		}
-		samples = 0;
-		std::fill(sum.begin(), sum.end(), glm::vec4(0.0f));
+		samples = 0;	// start the average again
 	}
 
 	// Ray-sphere (smallpt): solve t^2 + 2t d.(o-c) + |o-c|^2 - R^2 = 0 (d is normalised,
@@ -1987,7 +1961,7 @@ struct PathTracer {
 			n[farAxis] = d[farAxis] > 0.0f ? 1.0f : -1.0f;
 		}
 		normal = glm::normalize(b.normalMatrix * n);
-		uv = InstancedMesh::blockUV((o + t * d) * b.size, n) / textureTileSize;
+		uv = planarUV((o + t * d) * b.size, n) / textureTileSize;
 		return true;
 	}
 
@@ -1998,69 +1972,85 @@ struct PathTracer {
 		return !(fabs(along) < doorWidth / 2.0f && y < doorHeight);
 	}
 
+	// Is a point between a wall's surface and the border of the room? 'across' is its x or z.
+	static bool insideWall(float across) {
+		return fabs(across) >= roomSize / 2.0f - wallThickness && fabs(across) <= roomSize / 2.0f;
+	}
+
+	// Stores a hit on one of the room's own (diffuse) surfaces
+	static void setHit(TraceHit &hit, float t, glm::vec3 normal, glm::vec3 color, int pattern, glm::vec2 position) {
+		hit.t = t;
+		hit.normal = normal;
+		hit.color = color;
+		hit.pattern = pattern;
+		hit.uv = position / textureTileSize;
+		hit.material = DIFFUSE;
+		hit.light = false;
+		hit.block = false;
+	}
+
 	// Closest hit among the floor, ceiling, walls, light and objects of one room. Returns
 	// false when the ray hits nothing in this room, which means it leaves through a doorway.
-	bool intersectRoom(const TraceRay &r, int roomIndex, TraceHit &hit) const {
+	// Shadow rays go straight through glass blocks and only lose some light (hit.clear).
+	bool intersectRoom(const TraceRay &r, int roomIndex, TraceHit &hit, bool shadowRay) const {
 		const TraceRoom &room = traceRooms[roomIndex];
 		float s = roomSize / 2.0f;
+		float w = s - wallThickness;
 		glm::vec3 o = r.o - room.offset;	// ray origin relative to the room (centre of its floor)
+		glm::vec3 side(r.d.x > 0.0f ? 1.0f : -1.0f, r.d.y > 0.0f ? 1.0f : -1.0f, r.d.z > 0.0f ? 1.0f : -1.0f);	// where the ray is heading
 		hit.t = 1e30f;
+		hit.clear = 1.0f;
 
-		// Floor (y = 0) when going down, ceiling (y = roomHeight) when going up
 		if (r.d.y != 0.0f) {
-			float t = ((r.d.y < 0.0f ? 0.0f : roomHeight) - o.y) / r.d.y;
+			// Floor (y = 0) when going down, ceiling (y = roomHeight) when going up
+			float t = ((side.y < 0.0f ? 0.0f : roomHeight) - o.y) / r.d.y;
 			glm::vec3 p = o + t * r.d;
-			if (t > traceEpsilon && fabs(p.x) <= s && fabs(p.z) <= s) {
-				hit.t = t;
-				hit.normal = glm::vec3(0.0f, r.d.y < 0.0f ? 1.0f : -1.0f, 0.0f);
-				hit.color = white;
-				hit.pattern = r.d.y < 0.0f ? CHESSBOARD : PLASTER;
-				hit.uv = glm::vec2(p.x, p.z) / textureTileSize;
-				hit.material = DIFFUSE;
-				hit.light = false;
-			}
+			if (t > traceEpsilon && fabs(p.x) <= s && fabs(p.z) <= s)
+				setHit(hit, t, glm::vec3(0.0f, -side.y, 0.0f), white, side.y < 0.0f ? CHESSBOARD : PLASTER, glm::vec2(p.x, p.z));
 		}
-
-		// Light panel, 1 unit below the ceiling; it only shines downwards
 		if (r.d.y > 0.0f) {
+			// Light panel, 1 unit below the ceiling; it only shines downwards
 			float t = (roomHeight - 1.0f - o.y) / r.d.y;
 			glm::vec3 p = o + t * r.d;
 			if (t > traceEpsilon && t < hit.t && fabs(p.x) <= lightHalfX && fabs(p.z) <= lightHalfZ) {
 				hit.t = t;
-				hit.normal = glm::vec3(0.0f, -1.0f, 0.0f);
-				hit.color = glm::vec3(0.0f);
-				hit.material = DIFFUSE;
 				hit.light = true;
+			}
+			// Tops of the doorways
+			t = (doorHeight - o.y) / r.d.y;
+			p = o + t * r.d;
+			bool inSideWall = insideWall(p.x) && fabs(p.z) < doorWidth / 2.0f;	// left or right wall
+			bool inEndWall = insideWall(p.z) && fabs(p.x) < doorWidth / 2.0f;	// back or front wall
+			if (t > traceEpsilon && t < hit.t && (inSideWall || inEndWall)) {
+				glm::vec3 color = inEndWall ? white : (p.x > 0.0f ? room.rightColor : room.leftColor);
+				setHit(hit, t, glm::vec3(0.0f, -1.0f, 0.0f), color, room.wallPattern, glm::vec2(p.x, p.z));
 			}
 		}
 
 		// Walls. Only the two walls the ray is heading towards can be hit: the ray starts in
-		// this room, or came in through a doorway in one of the walls behind it.
-		if (r.d.x != 0.0f) {	// left (x = -s) or right (x = +s) wall, coloured per room
-			float t = ((r.d.x > 0.0f ? s : -s) - o.x) / r.d.x;
+		// this room, or came in through a doorway in one of the walls behind it. The same goes
+		// for the sides of the doorways, which are at +-doorWidth / 2.
+		if (r.d.x != 0.0f) {
+			float t = (side.x * w - o.x) / r.d.x;	// left (x = -w) or right (x = +w) wall, coloured per room
 			glm::vec3 p = o + t * r.d;
-			if (t > traceEpsilon && t < hit.t && onWall(p.z, p.y)) {
-				hit.t = t;
-				hit.normal = glm::vec3(r.d.x > 0.0f ? -1.0f : 1.0f, 0.0f, 0.0f);
-				hit.color = r.d.x > 0.0f ? room.rightColor : room.leftColor;
-				hit.pattern = room.wallPattern;
-				hit.uv = glm::vec2(p.z, p.y) / textureTileSize;
-				hit.material = DIFFUSE;
-				hit.light = false;
-			}
+			if (t > traceEpsilon && t < hit.t && onWall(p.z, p.y))
+				setHit(hit, t, glm::vec3(-side.x, 0.0f, 0.0f), side.x > 0.0f ? room.rightColor : room.leftColor, room.wallPattern, glm::vec2(p.z, p.y));
+
+			t = (side.x * doorWidth / 2.0f - o.x) / r.d.x;	// doorway sides in the back and front walls
+			p = o + t * r.d;
+			if (t > traceEpsilon && t < hit.t && insideWall(p.z) && p.y < doorHeight)
+				setHit(hit, t, glm::vec3(-side.x, 0.0f, 0.0f), white, room.wallPattern, glm::vec2(p.z, p.y));
 		}
-		if (r.d.z != 0.0f) {	// back (z = -s) or front (z = +s) wall, white
-			float t = ((r.d.z > 0.0f ? s : -s) - o.z) / r.d.z;
+		if (r.d.z != 0.0f) {
+			float t = (side.z * w - o.z) / r.d.z;	// back (z = -w) or front (z = +w) wall, white
 			glm::vec3 p = o + t * r.d;
-			if (t > traceEpsilon && t < hit.t && onWall(p.x, p.y)) {
-				hit.t = t;
-				hit.normal = glm::vec3(0.0f, 0.0f, r.d.z > 0.0f ? -1.0f : 1.0f);
-				hit.color = white;
-				hit.pattern = room.wallPattern;
-				hit.uv = glm::vec2(p.x, p.y) / textureTileSize;
-				hit.material = DIFFUSE;
-				hit.light = false;
-			}
+			if (t > traceEpsilon && t < hit.t && onWall(p.x, p.y))
+				setHit(hit, t, glm::vec3(0.0f, 0.0f, -side.z), white, room.wallPattern, glm::vec2(p.x, p.y));
+
+			t = (side.z * doorWidth / 2.0f - o.z) / r.d.z;	// doorway sides in the left and right walls
+			p = o + t * r.d;
+			if (t > traceEpsilon && t < hit.t && insideWall(p.x) && p.y < doorHeight)
+				setHit(hit, t, glm::vec3(0.0f, 0.0f, -side.z), p.x > 0.0f ? room.rightColor : room.leftColor, room.wallPattern, glm::vec2(p.x, p.y));
 		}
 
 		// Objects (the rays are in world space, so these use r, not o)
@@ -2069,7 +2059,12 @@ struct PathTracer {
 			glm::vec3 n;
 			glm::vec2 uv;
 			const TraceBlock &block = room.blocks[i];
-			if (intersectBlock(block, r, t, n, uv) && t < hit.t) {
+			if (!intersectBlock(block, r, t, n, uv)) continue;
+			if (shadowRay && block.material == GLASS) {
+				hit.clear *= glassShadow;
+				continue;
+			}
+			if (t < hit.t) {
 				hit.t = t;
 				hit.normal = n;
 				hit.color = block.color;
@@ -2077,6 +2072,7 @@ struct PathTracer {
 				hit.uv = uv;
 				hit.material = block.material;
 				hit.light = false;
+				hit.block = true;
 			}
 		}
 		for (size_t i = 0; i < room.spheres.size(); i++) {
@@ -2090,6 +2086,7 @@ struct PathTracer {
 				hit.uv = InstancedMesh::sphereUV(atan2(hit.normal.z, hit.normal.x), acos(glm::clamp(hit.normal.y, -1.0f, 1.0f)));
 				hit.material = sphere.material;
 				hit.light = false;
+				hit.block = false;
 			}
 		}
 		return hit.t < 1e30f;
@@ -2102,7 +2099,7 @@ struct PathTracer {
 		float s = roomSize / 2.0f;
 		for (int steps = 0; steps < 2 * gridSize; steps++) {
 			int index = gx * gridSize + gz;
-			if (intersectRoom(r, index, hit)) {
+			if (intersectRoom(r, index, hit, false)) {
 				hitRoom = index;
 				if (hit.material == DIFFUSE && !hit.light)
 					hit.color *= patternColor(hit.pattern, hit.uv);
@@ -2140,11 +2137,11 @@ struct PathTracer {
 		// Shadow ray. The light is in the same room as x, so only this room has to be tested.
 		TraceRay shadowRay = { x, L };
 		TraceHit hit;
-		if (intersectRoom(shadowRay, roomIndex, hit) && !hit.light)
+		if (intersectRoom(shadowRay, roomIndex, hit, true) && !hit.light)
 			return glm::vec3(0.0f);		// something is in the way
 
 		float area = 4.0f * lightHalfX * lightHalfZ;
-		return f * (float)M_1_PI * lightRadiance * cosSurface * cosLight * area / dist2;
+		return hit.clear * f * (float)M_1_PI * lightRadiance * cosSurface * cosLight * area / dist2;
 	}
 
 	// Radiance coming back along ray r (smallpt's radiance()). 'skipLight' is the room whose
@@ -2199,6 +2196,11 @@ struct PathTracer {
 		if (hit.material == MIRROR)
 			return f * radiance(reflected, hitRoom, depth, rng, -1);
 
+		// The light behind a glass block was already sampled by a shadow ray (sampleLight), so a
+		// path through the block must not count it again. Through a sphere it does count: that
+		// is the caustic, the light the sphere focuses on the floor.
+		int skip = hit.block ? skipLight : -1;
+
 		// Glass (smallpt): refraction by Snell's law with indices 1 (air) and 1.5 (glass)
 		bool into = glm::dot(n, nl) > 0.0f;		// is the ray entering the glass?
 		float nc = 1.0f, nt = 1.5f;
@@ -2206,7 +2208,7 @@ struct PathTracer {
 		float ddn = glm::dot(r.d, nl);
 		float cos2t = 1.0f - nnt * nnt * (1.0f - ddn * ddn);
 		if (cos2t < 0.0f)		// total internal reflection
-			return f * radiance(reflected, hitRoom, depth, rng, -1);
+			return f * radiance(reflected, hitRoom, depth, rng, skip);
 		glm::vec3 tdir = glm::normalize(r.d * nnt - n * ((into ? 1.0f : -1.0f) * (ddn * nnt + sqrtf(cos2t))));
 		TraceRay refracted = { x, tdir };
 
@@ -2219,10 +2221,10 @@ struct PathTracer {
 			// probability P, and divide by that probability
 			float P = 0.25f + 0.5f * Re, RP = Re / P, TP = Tr / (1.0f - P);
 			if (uniformRandom(rng) < P)
-				return f * radiance(reflected, hitRoom, depth, rng, -1) * RP;
-			return f * radiance(refracted, hitRoom, depth, rng, -1) * TP;
+				return f * radiance(reflected, hitRoom, depth, rng, skip) * RP;
+			return f * radiance(refracted, hitRoom, depth, rng, skip) * TP;
 		}
-		return f * (radiance(reflected, hitRoom, depth, rng, -1) * Re + radiance(refracted, hitRoom, depth, rng, -1) * Tr);
+		return f * (radiance(reflected, hitRoom, depth, rng, skip) * Re + radiance(refracted, hitRoom, depth, rng, skip) * Tr);
 	}
 
 	// One thread's share of a frame: one new sample for each pixel in rows first, first + step, ...
@@ -2271,9 +2273,10 @@ struct PathTracer {
 		// The camera moved: the old samples belong to a different view, so start again
 		if (viewProjection != lastViewProjection) {
 			samples = 0;
-			std::fill(sum.begin(), sum.end(), glm::vec4(0.0f));
 			lastViewProjection = viewProjection;
 		}
+		if (samples == 0)
+			std::fill(sum.begin(), sum.end(), glm::vec4(0.0f));
 		int cameraRoom = roomAt(eye);
 		if (cameraRoom < 0) return;
 
@@ -2302,8 +2305,7 @@ static void updateCamera(float deltaTime) {
 	if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) cameraYaw += turnSpeed * deltaTime;
 	if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS)    cameraPitch += turnSpeed * deltaTime;
 	if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS)  cameraPitch -= turnSpeed * deltaTime;
-	if (cameraPitch > 89.0f) cameraPitch = 89.0f;	// stop the view flipping over the top
-	if (cameraPitch < -89.0f) cameraPitch = -89.0f;
+	cameraPitch = glm::clamp(cameraPitch, -89.0f, 89.0f);	// stop the view flipping over the top
 
 	glm::vec3 front = getCameraFront();
 	glm::vec3 right = glm::normalize(glm::cross(front, up));
@@ -2334,6 +2336,8 @@ int main(void)
 	glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE); // For MacOS
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
+	glfwWindowHint(GLFW_RESIZABLE, GL_FALSE);	// the G-buffer and the traced image have a fixed size
+
 	// Open a window and create its OpenGL context
 	window = glfwCreateWindow(windowWidth, windowHeight, "Tracing the Unbounded World", NULL, NULL);
 	if (window == NULL)
@@ -2358,7 +2362,7 @@ int main(void)
 		return -1;
 	}
 
-	// Size of the window's framebuffer. Usually this is the size of the window itself, but on some platforms like Mac it can be 2x the size of the window.
+	// Usually the size of the window itself, but on some platforms like Mac it can be 2x that
     glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
 
 	glEnable(GL_DEPTH_TEST);
@@ -2672,9 +2676,7 @@ static void cursor_callback(GLFWwindow *window, double xpos, double ypos) {
 	}
 
 	cameraYaw += float(xpos - lastX) * mouseSensitivity;
-	cameraPitch -= float(ypos - lastY) * mouseSensitivity;	// screen y goes down
-	if (cameraPitch > 89.0f) cameraPitch = 89.0f;
-	if (cameraPitch < -89.0f) cameraPitch = -89.0f;
+	cameraPitch -= float(ypos - lastY) * mouseSensitivity;	// screen y goes down (updateCamera limits the pitch)
 	lastX = xpos;
 	lastY = ypos;
 }

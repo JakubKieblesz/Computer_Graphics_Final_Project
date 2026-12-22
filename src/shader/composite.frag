@@ -3,7 +3,7 @@
 // Final pass: puts the G-buffer, the SSAO, the bloom and the path traced image together into
 // the image on screen.
 //   colour = direct light + emission + ambient * albedo * AO
-//   blended with the path traced colour (P key)
+//   blended with the path traced colour (P and L keys)
 //   then exposure, + bloom, Reinhard tone mapping, gamma 2.2 (as in Lab 3), and distance fog.
 
 in vec2 uv;

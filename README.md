@@ -29,7 +29,7 @@ cd build
 | V | Show the raw ambient occlusion buffer |
 | H | Toggle shadows |
 | P | Fade the path traced image (global illumination: mirror and glass spheres and blocks, colour bleeding, soft shadows) in or out, traced at half the window resolution (about 4-7 FPS). Hold the camera still and it converges. |
-| L | The same at 1/3 of the window resolution: softer, but about twice as fast (about 10-14 FPS) and quicker to converge. L/P switch between the two; the same key again turns it off. |
+| L | The same at 1/3 of the window resolution: softer, but about twice as fast (about 9-14 FPS) and quicker to converge. L/P switch between the two; the same key again turns it off. |
 | Space | Save the shadow map atlas (5×5 rooms) to `depth_light.png` |
 | Esc | Quit |
 
