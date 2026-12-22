@@ -14,7 +14,8 @@ in vec3 worldPosition;
 in vec3 worldNormal;
 in vec2 uv;
 
-layout(location = 0) out vec3 hdrColor;      // direct light (with shadows) + emission, linear HDR, before exposure
+layout(location = 0) out vec4 hdrColor;      // rgb = direct light (with shadows) + emission, linear HDR, before exposure
+                                             // a = 1 where the path tracer can replace the colour, 0 for the character
 layout(location = 1) out vec4 albedoFog;     // rgb = albedo (the ambient light is added later), a = fog factor
 layout(location = 2) out vec3 viewNormal;    // view-space normal, for SSAO
 layout(location = 3) out vec3 viewPosition;  // view-space position, for SSAO
@@ -34,6 +35,7 @@ uniform sampler2D textureSampler; // surface texture (floor tiles or wall plaste
 uniform vec3 cameraPosition;
 uniform float fogDensity;        // 0 turns the fog off
 uniform vec3 fogColor;           // same as the background colour, so far rooms fade into it
+uniform int rasterOnly;          // 1 for the character, which the path tracer does not trace
 
 // Returns 1.0 when lit, 0.2 when in shadow (the lab's darkening factor), averaged over a
 // 3x3 neighbourhood of shadow-map texels (percentage-closer filtering) to soften the edges.
@@ -116,7 +118,7 @@ void main()
 		radiance = emission;
 
 	// G-buffer outputs (tone mapping and gamma happen later, in composite.frag)
-	hdrColor = radiance;
+	hdrColor = vec4(radiance, rasterOnly == 1 ? 0.0 : 1.0);
 
 	// Distance fog factor (exponential squared): f = exp(-(d * density)^2) is 1 near the
 	// camera and goes to 0 far away, where the colour becomes the background colour. This

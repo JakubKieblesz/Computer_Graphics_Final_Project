@@ -18,6 +18,7 @@
 #include <random>
 #include <algorithm>
 #include <iostream>
+#include <thread>
 #define _USE_MATH_DEFINES
 #include <math.h>
 
@@ -91,10 +92,13 @@ static float lightHeight = 545.0f;
 // The ceiling light panels glow (emission, before exposure). After the exposure of 20 they
 // are ~20x brighter than white, so they stand out in the bloom bright pass.
 const glm::vec3 lightPanelEmission(1.0f, 1.0f, 1.0f);
+// Half the size of the light panel in x and z (the Cornell box light is 130 x 105)
+const float lightHalfX = 65.0f;
+const float lightHalfZ = 52.5f;
 
 // Post-processing settings (see struct PostProcessing)
 static float exposure = 20.0f;			// HDR colour multiplier before tone mapping (Lab 3's value)
-static float ambient = 0.005f;			// ambient light (before exposure): stands in for indirect light
+static float ambient = 0.02f;			// ambient light (before exposure): stands in for indirect light, set to match the path tracer
 static float bloomThreshold = 2.0f;		// only the brightness above this (after exposure) glows
 static float bloomStrength = 0.5f;		// how much of the blurred glow is added back
 static int bloomBlurPasses = 4;			// each pass = one horizontal + one vertical Gaussian blur
@@ -106,6 +110,7 @@ static bool bloomOn = true;			// B
 static bool ssaoOn = true;			// O
 static bool showAO = false;			// V: show the raw ambient occlusion buffer
 static bool shadowsOn = true;		// H
+static bool pathTracingOn = false;	// P (1/2 resolution, sharper) or L (1/3 resolution, faster): blend in the path traced image
 
 // Camera view matrix of the current frame (global, like the labs' camera globals, because
 // room.frag needs it for the view-space G-buffer outputs)
@@ -277,6 +282,10 @@ const glm::vec3 wallPairs[numWallPairs][2] = {
 };
 const int numSphereColors = 4;
 const glm::vec3 sphereColors[numSphereColors] = { red, blue, yellow, cyan };
+// Mirror and glass spheres: OpenGL draws them as plain light grey / light cyan spheres.
+// The path tracer recognises these colours and renders them as a real mirror and glass.
+const glm::vec3 mirrorColor(0.9f, 0.9f, 0.9f);
+const glm::vec3 glassColor(0.75f, 0.9f, 0.9f);
 
 // Integer hash of the room coordinates (the spatial hash with large primes from
 // Teschner et al. 2003, then some bit mixing). Used as the seed of the random generator.
@@ -423,7 +432,7 @@ struct Room {
 		plainEnd = (int)index_buffer_data.size();
 
 		// Light panel (drawn with emission, so it glows)
-		float lx = 65.0f, lz = 52.5f;	// same size as the Cornell box light
+		float lx = lightHalfX, lz = lightHalfZ;
 		addQuad(glm::vec3(-lx, h - 1, -lz), glm::vec3(lx, h - 1, -lz), glm::vec3(lx, h - 1, lz), glm::vec3(-lx, h - 1, lz), glm::vec3(0, -1, 0), one);
 		lightEnd = (int)index_buffer_data.size();
 
@@ -1227,6 +1236,9 @@ struct MyBot {
 		setSceneUniforms(programID, vp, shadowTexture);
 		glUniformMatrix4fv(modelMatrixID, 1, GL_FALSE, &modelMatrix[0][0]);
 		glUniform3fv(tintID, 1, &color[0]);
+		// The path tracer does not trace the animated character, so mark its pixels in the
+		// G-buffer: the composite then keeps the OpenGL colour there
+		glUniform1i(glGetUniformLocation(programID, "rasterOnly"), 1);
 		glActiveTexture(GL_TEXTURE1);
 		glBindTexture(GL_TEXTURE_2D, textureID);
 		glActiveTexture(GL_TEXTURE0);
@@ -1295,6 +1307,7 @@ static std::vector<RoomInfo> rooms;
 // tiles of the rooms the character is in are redrawn.
 // ---------------------------------------------------------------------------
 static bool redrawAllShadows = true;	// set when the world is regenerated
+static bool rebuildTraceScene = true;	// same, for the path tracer's copy of the scene
 
 // Renders the depth of one room's light into its tile of the atlas (the shadow FBO must be bound)
 static void renderShadowTile(int tx, int tz, Room &room, InstancedMesh &blocks, InstancedMesh &spheres, MyBot &bot) {
@@ -1387,12 +1400,11 @@ static void generateRoom(int gx, int gz, glm::vec3 offset, InstancedMesh &blocks
 		model = glm::scale(model, glm::vec3(radius));
 		spheres.instanceModels.push_back(model);
 
-		// Material: coloured, or a light grey / light cyan stand-in for the mirror and glass
-		// spheres that the path tracer will render properly later
+		// Material: coloured (diffuse), mirror or glass (see mirrorColor / glassColor)
 		int kind = rng() % 3;
 		if (kind == 0)      spheres.instanceColors.push_back(sphereColors[rng() % numSphereColors]);
-		else if (kind == 1) spheres.instanceColors.push_back(glm::vec3(0.9f, 0.9f, 0.9f));
-		else                spheres.instanceColors.push_back(glm::vec3(0.75f, 0.9f, 0.9f));
+		else if (kind == 1) spheres.instanceColors.push_back(mirrorColor);
+		else                spheres.instanceColors.push_back(glassColor);
 	}
 }
 
@@ -1415,6 +1427,7 @@ static void generateWorld(InstancedMesh &blocks, InstancedMesh &spheres) {
 	blocks.updateInstances();
 	spheres.updateInstances();
 	redrawAllShadows = true;	// the rooms around the camera are different now
+	rebuildTraceScene = true;	// and the path tracer needs the new rooms as well
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,8 +1604,9 @@ struct PostProcessing {
 		glClearBufferfv(GL_COLOR, 3, farPosition);
 	}
 
-	// Runs the post-processing passes and draws the final image on the screen
-	void render(glm::mat4 projection) {
+	// Runs the post-processing passes and draws the final image on the screen.
+	// tracedTexture / traceBlend: the path traced image and how much of it to show (0 = none).
+	void render(glm::mat4 projection, GLuint tracedTexture, float traceBlend) {
 		glDisable(GL_DEPTH_TEST);	// full-screen passes, no depth needed
 
 		// ---- SSAO (only when it is used) ----
@@ -1652,6 +1666,8 @@ struct PostProcessing {
 		bindTexture(compositeProgramID, "albedoTexture", 1, albedoTexture);
 		bindTexture(compositeProgramID, "aoTexture", 2, ssaoBlurTexture);
 		bindTexture(compositeProgramID, "bloomTexture", 3, bloomTexture[0]);
+		bindTexture(compositeProgramID, "tracedTexture", 4, tracedTexture);
+		glUniform1f(glGetUniformLocation(compositeProgramID, "traceBlend"), traceBlend);
 		glUniform1f(glGetUniformLocation(compositeProgramID, "ambient"), ambient);
 		glUniform1f(glGetUniformLocation(compositeProgramID, "exposure"), exposure);
 		glUniform1f(glGetUniformLocation(compositeProgramID, "bloomStrength"), bloomOn ? bloomStrength : 0.0f);
@@ -1681,6 +1697,487 @@ struct PostProcessing {
 		glDeleteProgram(brightProgramID);
 		glDeleteProgram(blurProgramID);
 		glDeleteProgram(compositeProgramID);
+	}
+};
+
+// ---------------------------------------------------------------------------
+// Path tracer (global illumination), based on smallpt by Kevin Beason (Tutorial 8).
+// It runs on the CPU and traces the same rooms that OpenGL draws:
+//   - diffuse surfaces: a cosine-weighted random bounce (diffuse interreflection,
+//     i.e. colour bleeding) plus explicit sampling of the room's area light
+//     (soft shadows)
+//   - mirror spheres: perfect reflection
+//   - glass spheres: refraction with Fresnel reflection (smallpt's REFR)
+// Every frame each pixel gets one more sample (path), and the average of all the
+// samples so far is shown (progressive accumulation). When the camera moves, the
+// average starts again. The image is traced at a reduced resolution by several
+// std::threads, uploaded as a texture and blended into the OpenGL image in
+// composite.frag.
+//
+// Acceleration structure: the rooms themselves form a uniform grid. A ray only
+// tests the walls and objects of the room it is in. If it hits nothing there, it
+// left through a doorway, so it steps into the neighbouring room (like a 2D DDA).
+// Every object lies completely inside its room, so no hit is ever missed.
+// ---------------------------------------------------------------------------
+
+static int traceDivisor = 2;			// trace at 1/2 of the window size in x and y (P key, sharper) or 1/3 (L key, about twice as fast)
+const float traceEpsilon = 0.05f;		// hits closer than this are ignored (the surface the ray starts on)
+const float traceClamp = 0.25f;			// largest radiance one sample may add (removes rare "fireflies")
+
+enum TraceMaterial { DIFFUSE, MIRROR, GLASS };	// smallpt's Refl_t { DIFF, SPEC, REFR }
+
+struct TraceRay {
+	glm::vec3 o, d;		// P(t) = o + t * d, with d normalised
+};
+
+struct TraceSphere {
+	glm::vec3 center;
+	float radius;
+	glm::vec3 color;
+	TraceMaterial material;
+};
+
+// A block is InstancedMesh's unit block (x, z in [-0.5, 0.5], y in [0, 1]) moved by its model
+// matrix. Instead of moving the block, the ray is moved into the block's own space.
+struct TraceBlock {
+	glm::mat4 inverseModel;		// world -> block space
+	glm::mat3 normalMatrix;		// block-space normal -> world normal: transpose(inverse(M))
+	glm::vec3 color;
+};
+
+// One cell of the grid: a room's wall colours and the objects inside it
+struct TraceRoom {
+	glm::vec3 offset;
+	glm::vec3 leftColor, rightColor;
+	std::vector<TraceBlock> blocks;
+	std::vector<TraceSphere> spheres;
+};
+
+// The closest intersection along a ray
+struct TraceHit {
+	float t;
+	glm::vec3 normal;		// outwards for objects, into the room for walls
+	glm::vec3 color;
+	TraceMaterial material;
+	bool light;				// hit a ceiling light panel
+};
+
+// Uniform random number in [0, 1), from the top 24 bits of the generator
+static float uniformRandom(std::mt19937 &rng) {
+	return (rng() >> 8) * (1.0f / 16777216.0f);
+}
+
+struct PathTracer {
+	int width, height;					// size of the traced image
+	int gridSize;						// rooms per side (2 * gridRadius + 1)
+	std::vector<TraceRoom> traceRooms;	// the rooms OpenGL draws, index = (x + R) * gridSize + (z + R)
+	glm::vec3 lightRadiance;			// radiance given off by a light panel
+
+	std::vector<glm::vec4> sum;			// per pixel: the sum of all samples so far
+	std::vector<glm::vec4> image;		// per pixel: sum / samples (what is uploaded)
+	int samples;						// samples per pixel so far
+	glm::mat4 lastViewProjection;		// to notice when the camera moves
+	int numThreads;
+	GLuint textureID;
+
+	void initialize(int w, int h) {
+		width = w;
+		height = h;
+		gridSize = 2 * gridRadius + 1;
+		sum.assign(width * height, glm::vec4(0.0f));
+		image.assign(width * height, glm::vec4(0.0f));
+		samples = 0;
+		lastViewProjection = glm::mat4(0.0f);
+
+		// OpenGL lights the rooms with a point light of intensity I. A small Lambertian panel
+		// with radiance Le and area A has intensity Le * A straight below it, so Le = I / A
+		// makes the traced rooms as bright as the OpenGL ones.
+		lightRadiance = lightIntensity / (4.0f * lightHalfX * lightHalfZ);
+
+		// One thread per hardware thread (12 on the i5-1335U)
+		numThreads = (int)std::thread::hardware_concurrency();
+		if (numThreads < 1) numThreads = 4;
+
+		// Float texture: the traced values are HDR (above 1)
+		textureID = createRenderTexture(width, height, GL_RGBA32F, GL_RGBA, GL_LINEAR);
+	}
+
+	// Index of the room that contains point p (-1 outside the grid)
+	int roomAt(glm::vec3 p) const {
+		int gx = (int)floor(p.x / roomSize + 0.5f) + gridRadius;
+		int gz = (int)floor(p.z / roomSize + 0.5f) + gridRadius;
+		if (gx < 0 || gz < 0 || gx >= gridSize || gz >= gridSize) return -1;
+		return gx * gridSize + gz;
+	}
+
+	// Copies the rooms and objects that OpenGL draws (called whenever the world is regenerated)
+	void buildScene(const std::vector<RoomInfo> &rooms, const InstancedMesh &blocks, const InstancedMesh &spheres) {
+		traceRooms.clear();
+		traceRooms.resize(gridSize * gridSize);
+		for (size_t i = 0; i < rooms.size(); i++) {
+			int index = roomAt(rooms[i].offset);
+			traceRooms[index].offset = rooms[i].offset;
+			traceRooms[index].leftColor = rooms[i].leftColor;
+			traceRooms[index].rightColor = rooms[i].rightColor;
+		}
+
+		// Each object goes into the room its position is in
+		for (size_t i = 0; i < blocks.instanceModels.size(); i++) {
+			glm::mat4 model = blocks.instanceModels[i];
+			TraceBlock block;
+			block.inverseModel = glm::inverse(model);
+			block.normalMatrix = glm::transpose(glm::mat3(block.inverseModel));
+			block.color = blocks.instanceColors[i];
+			traceRooms[roomAt(glm::vec3(model[3]))].blocks.push_back(block);
+		}
+		for (size_t i = 0; i < spheres.instanceModels.size(); i++) {
+			glm::mat4 model = spheres.instanceModels[i];	// translate(centre) * scale(radius)
+			TraceSphere sphere;
+			sphere.center = glm::vec3(model[3]);
+			sphere.radius = glm::length(glm::vec3(model[0]));
+			sphere.color = spheres.instanceColors[i];
+			sphere.material = DIFFUSE;
+			if (sphere.color == mirrorColor) { sphere.material = MIRROR; sphere.color = glm::vec3(0.999f); }	// smallpt's values
+			if (sphere.color == glassColor)  { sphere.material = GLASS;  sphere.color = glm::vec3(0.999f); }
+			traceRooms[roomAt(sphere.center)].spheres.push_back(sphere);
+		}
+		samples = 0;
+		std::fill(sum.begin(), sum.end(), glm::vec4(0.0f));
+	}
+
+	// Ray-sphere (smallpt): solve t^2 + 2t d.(o-c) + |o-c|^2 - R^2 = 0 (d is normalised,
+	// so a = 1). Returns the nearest t in front of the ray, or 0 for a miss.
+	static float intersectSphere(const TraceSphere &s, const TraceRay &r) {
+		glm::vec3 op = s.center - r.o;
+		float b = glm::dot(op, r.d);
+		float det = b * b - glm::dot(op, op) + s.radius * s.radius;
+		if (det < 0.0f) return 0.0f;
+		det = sqrtf(det);
+		float t;
+		return (t = b - det) > traceEpsilon ? t : ((t = b + det) > traceEpsilon ? t : 0.0f);
+	}
+
+	// Ray-box "slab" test in the block's own space, where it is the axis-aligned unit block.
+	// The direction is not normalised there, which keeps t the same as in world space.
+	static bool intersectBlock(const TraceBlock &b, const TraceRay &r, float &t, glm::vec3 &normal) {
+		glm::vec3 o = glm::vec3(b.inverseModel * glm::vec4(r.o, 1.0f));
+		glm::vec3 d = glm::mat3(b.inverseModel) * r.d;
+		glm::vec3 boxMin(-0.5f, 0.0f, -0.5f), boxMax(0.5f, 1.0f, 0.5f);
+
+		// For each axis, the ray is between the two faces for t in [t0, t1]. It is inside the
+		// box where all three intervals overlap: [largest t0, smallest t1].
+		float tNear = -1e30f, tFar = 1e30f;
+		int axis = 0;
+		for (int a = 0; a < 3; a++) {
+			if (fabs(d[a]) < 1e-9f) {	// parallel to these faces: must already be between them
+				if (o[a] < boxMin[a] || o[a] > boxMax[a]) return false;
+				continue;
+			}
+			float t0 = (boxMin[a] - o[a]) / d[a];
+			float t1 = (boxMax[a] - o[a]) / d[a];
+			if (t0 > t1) std::swap(t0, t1);
+			if (t0 > tNear) { tNear = t0; axis = a; }
+			if (t1 < tFar) tFar = t1;
+		}
+		if (tNear > tFar || tNear < traceEpsilon) return false;	// missed, or the box is behind the ray
+
+		// The face entered is on the axis of tNear, facing against the ray
+		glm::vec3 n(0.0f);
+		n[axis] = d[axis] > 0.0f ? -1.0f : 1.0f;
+		normal = glm::normalize(b.normalMatrix * n);
+		t = tNear;
+		return true;
+	}
+
+	// Is a point on a wall (not in its doorway)? 'along' is the position along the wall,
+	// measured from the wall's centre, the same way addWallWithDoor builds it.
+	static bool onWall(float along, float y) {
+		if (fabs(along) > roomSize / 2.0f || y < 0.0f || y > roomHeight) return false;
+		return !(fabs(along) < doorWidth / 2.0f && y < doorHeight);
+	}
+
+	// Closest hit among the floor, ceiling, walls, light and objects of one room. Returns
+	// false when the ray hits nothing in this room, which means it leaves through a doorway.
+	bool intersectRoom(const TraceRay &r, int roomIndex, TraceHit &hit) const {
+		const TraceRoom &room = traceRooms[roomIndex];
+		float s = roomSize / 2.0f;
+		glm::vec3 o = r.o - room.offset;	// ray origin relative to the room (centre of its floor)
+		hit.t = 1e30f;
+
+		// Floor (y = 0) when going down, ceiling (y = roomHeight) when going up
+		if (r.d.y != 0.0f) {
+			float t = ((r.d.y < 0.0f ? 0.0f : roomHeight) - o.y) / r.d.y;
+			glm::vec3 p = o + t * r.d;
+			if (t > traceEpsilon && fabs(p.x) <= s && fabs(p.z) <= s) {
+				hit.t = t;
+				hit.normal = glm::vec3(0.0f, r.d.y < 0.0f ? 1.0f : -1.0f, 0.0f);
+				hit.color = white;
+				hit.material = DIFFUSE;
+				hit.light = false;
+			}
+		}
+
+		// Light panel, 1 unit below the ceiling; it only shines downwards
+		if (r.d.y > 0.0f) {
+			float t = (roomHeight - 1.0f - o.y) / r.d.y;
+			glm::vec3 p = o + t * r.d;
+			if (t > traceEpsilon && t < hit.t && fabs(p.x) <= lightHalfX && fabs(p.z) <= lightHalfZ) {
+				hit.t = t;
+				hit.normal = glm::vec3(0.0f, -1.0f, 0.0f);
+				hit.color = glm::vec3(0.0f);
+				hit.material = DIFFUSE;
+				hit.light = true;
+			}
+		}
+
+		// Walls. Only the two walls the ray is heading towards can be hit: the ray starts in
+		// this room, or came in through a doorway in one of the walls behind it.
+		if (r.d.x != 0.0f) {	// left (x = -s) or right (x = +s) wall, coloured per room
+			float t = ((r.d.x > 0.0f ? s : -s) - o.x) / r.d.x;
+			glm::vec3 p = o + t * r.d;
+			if (t > traceEpsilon && t < hit.t && onWall(p.z, p.y)) {
+				hit.t = t;
+				hit.normal = glm::vec3(r.d.x > 0.0f ? -1.0f : 1.0f, 0.0f, 0.0f);
+				hit.color = r.d.x > 0.0f ? room.rightColor : room.leftColor;
+				hit.material = DIFFUSE;
+				hit.light = false;
+			}
+		}
+		if (r.d.z != 0.0f) {	// back (z = -s) or front (z = +s) wall, white
+			float t = ((r.d.z > 0.0f ? s : -s) - o.z) / r.d.z;
+			glm::vec3 p = o + t * r.d;
+			if (t > traceEpsilon && t < hit.t && onWall(p.x, p.y)) {
+				hit.t = t;
+				hit.normal = glm::vec3(0.0f, 0.0f, r.d.z > 0.0f ? -1.0f : 1.0f);
+				hit.color = white;
+				hit.material = DIFFUSE;
+				hit.light = false;
+			}
+		}
+
+		// Objects (the rays are in world space, so these use r, not o)
+		for (size_t i = 0; i < room.blocks.size(); i++) {
+			float t;
+			glm::vec3 n;
+			if (intersectBlock(room.blocks[i], r, t, n) && t < hit.t) {
+				hit.t = t;
+				hit.normal = n;
+				hit.color = room.blocks[i].color;
+				hit.material = DIFFUSE;
+				hit.light = false;
+			}
+		}
+		for (size_t i = 0; i < room.spheres.size(); i++) {
+			const TraceSphere &sphere = room.spheres[i];
+			float t = intersectSphere(sphere, r);
+			if (t > 0.0f && t < hit.t) {
+				hit.t = t;
+				hit.normal = glm::normalize(r.o + t * r.d - sphere.center);
+				hit.color = sphere.color;
+				hit.material = sphere.material;
+				hit.light = false;
+			}
+		}
+		return hit.t < 1e30f;
+	}
+
+	// Closest hit along the ray, starting in room 'roomIndex' and walking from room to room
+	// through the doorways. 'hitRoom' returns the room of the surface that was hit.
+	bool intersect(const TraceRay &r, int roomIndex, TraceHit &hit, int &hitRoom) const {
+		int gx = roomIndex / gridSize, gz = roomIndex % gridSize;
+		float s = roomSize / 2.0f;
+		for (int steps = 0; steps < 2 * gridSize; steps++) {
+			int index = gx * gridSize + gz;
+			if (intersectRoom(r, index, hit)) {
+				hitRoom = index;
+				return true;
+			}
+			// Nothing in this room. Which side of it does the ray leave through first?
+			glm::vec3 o = r.o - traceRooms[index].offset;
+			float tx = r.d.x != 0.0f ? ((r.d.x > 0.0f ? s : -s) - o.x) / r.d.x : 1e30f;
+			float tz = r.d.z != 0.0f ? ((r.d.z > 0.0f ? s : -s) - o.z) / r.d.z : 1e30f;
+			if (tx < tz) gx += r.d.x > 0.0f ? 1 : -1;
+			else         gz += r.d.z > 0.0f ? 1 : -1;
+			if (gx < 0 || gz < 0 || gx >= gridSize || gz >= gridSize)
+				return false;	// left the grid of rooms (hidden by the fog anyway)
+		}
+		return false;
+	}
+
+	// Direct light from the room's own light panel (explicit light sampling, as in smallpt,
+	// but for a rectangle instead of a sphere). Pick a random point on the panel and cast a
+	// shadow ray to it. Because many different points are used, shadow edges come out soft.
+	//   direct = f / pi * Le * cos(theta_surface) * cos(theta_light) * area / distance^2
+	glm::vec3 sampleLight(glm::vec3 x, glm::vec3 nl, glm::vec3 f, int roomIndex, std::mt19937 &rng) const {
+		float u = uniformRandom(rng) * 2.0f - 1.0f;
+		float v = uniformRandom(rng) * 2.0f - 1.0f;
+		glm::vec3 lightPoint = traceRooms[roomIndex].offset + glm::vec3(u * lightHalfX, roomHeight - 1.0f, v * lightHalfZ);
+
+		glm::vec3 L = lightPoint - x;
+		float dist2 = glm::dot(L, L);
+		L = L / sqrtf(dist2);
+		float cosSurface = glm::dot(nl, L);
+		float cosLight = L.y;		// the panel faces straight down: cos = dot(-L, (0, -1, 0))
+		if (cosSurface <= 0.0f || cosLight <= 0.0f)
+			return glm::vec3(0.0f);
+
+		// Shadow ray. The light is in the same room as x, so only this room has to be tested.
+		TraceRay shadowRay = { x, L };
+		TraceHit hit;
+		if (intersectRoom(shadowRay, roomIndex, hit) && !hit.light)
+			return glm::vec3(0.0f);		// something is in the way
+
+		float area = 4.0f * lightHalfX * lightHalfZ;
+		return f * (float)M_1_PI * lightRadiance * cosSurface * cosLight * area / dist2;
+	}
+
+	// Radiance coming back along ray r (smallpt's radiance()). 'skipLight' is the room whose
+	// light was already sampled directly at the previous (diffuse) bounce: hitting that light
+	// now must add nothing, or its light would be counted twice (smallpt's E parameter).
+	glm::vec3 radiance(const TraceRay &r, int roomIndex, int depth, std::mt19937 &rng, int skipLight) const {
+		TraceHit hit;
+		int hitRoom;
+		if (!intersect(r, roomIndex, hit, hitRoom))
+			return glm::vec3(0.0f);
+		return shade(r, hit, hitRoom, depth, rng, skipLight);
+	}
+
+	// Radiance leaving the hit point back towards the ray's origin
+	glm::vec3 shade(const TraceRay &r, const TraceHit &hit, int hitRoom, int depth, std::mt19937 &rng, int skipLight) const {
+		if (hit.light)
+			return hitRoom == skipLight ? glm::vec3(0.0f) : lightRadiance;
+
+		glm::vec3 x = r.o + r.d * hit.t;						// hit point
+		glm::vec3 n = hit.normal;
+		glm::vec3 nl = glm::dot(n, r.d) < 0.0f ? n : -n;		// normal on the side the ray came from
+		glm::vec3 f = hit.color;
+
+		// Russian roulette (smallpt): after 5 bounces, continue with probability p = max(f) and
+		// divide by p, so the average stays correct. (The hard limit only protects the stack.)
+		float p = std::max(f.x, std::max(f.y, f.z));
+		if (++depth > 5) {
+			if (depth > 20 || uniformRandom(rng) >= p)
+				return glm::vec3(0.0f);
+			f = f / p;
+		}
+
+		if (hit.material == DIFFUSE) {
+			// Cosine-weighted random direction in the hemisphere around nl (smallpt):
+			// angle r1 around the normal, sin^2 of the angle from it = r2
+			float r1 = 2.0f * (float)M_PI * uniformRandom(rng);
+			float r2 = uniformRandom(rng);
+			float r2s = sqrtf(r2);
+			glm::vec3 w = nl;
+			glm::vec3 u = glm::normalize(glm::cross(fabs(w.x) > 0.1f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0), w));
+			glm::vec3 v = glm::cross(w, u);
+			glm::vec3 d = glm::normalize(u * cosf(r1) * r2s + v * sinf(r1) * r2s + w * sqrtf(1.0f - r2));
+
+			// Direct light (soft shadows) + indirect light from the bounce (colour bleeding)
+			glm::vec3 direct = sampleLight(x, nl, f, hitRoom, rng);
+			TraceRay bounce = { x, d };
+			return direct + f * radiance(bounce, hitRoom, depth, rng, hitRoom);
+		}
+
+		// Mirror: R = D - 2 (N.D) N
+		TraceRay reflected = { x, r.d - n * 2.0f * glm::dot(n, r.d) };
+		if (hit.material == MIRROR)
+			return f * radiance(reflected, hitRoom, depth, rng, -1);
+
+		// Glass (smallpt): refraction by Snell's law with indices 1 (air) and 1.5 (glass)
+		bool into = glm::dot(n, nl) > 0.0f;		// is the ray entering the glass?
+		float nc = 1.0f, nt = 1.5f;
+		float nnt = into ? nc / nt : nt / nc;
+		float ddn = glm::dot(r.d, nl);
+		float cos2t = 1.0f - nnt * nnt * (1.0f - ddn * ddn);
+		if (cos2t < 0.0f)		// total internal reflection
+			return f * radiance(reflected, hitRoom, depth, rng, -1);
+		glm::vec3 tdir = glm::normalize(r.d * nnt - n * ((into ? 1.0f : -1.0f) * (ddn * nnt + sqrtf(cos2t))));
+		TraceRay refracted = { x, tdir };
+
+		// Fresnel reflectance Re by Schlick's approximation; the rest (Tr) is transmitted
+		float a = nt - nc, b = nt + nc, R0 = a * a / (b * b);
+		float c = 1.0f - (into ? -ddn : glm::dot(tdir, n));
+		float Re = R0 + (1.0f - R0) * c * c * c * c * c, Tr = 1.0f - Re;
+		if (depth > 2) {
+			// Deeper in the path: follow only one of the two rays, chosen at random with
+			// probability P, and divide by that probability
+			float P = 0.25f + 0.5f * Re, RP = Re / P, TP = Tr / (1.0f - P);
+			if (uniformRandom(rng) < P)
+				return f * radiance(reflected, hitRoom, depth, rng, -1) * RP;
+			return f * radiance(refracted, hitRoom, depth, rng, -1) * TP;
+		}
+		return f * (radiance(reflected, hitRoom, depth, rng, -1) * Re + radiance(refracted, hitRoom, depth, rng, -1) * Tr);
+	}
+
+	// One thread's share of a frame: one new sample for each pixel in rows first, first + step, ...
+	// (interleaved rows, so every thread gets a similar mix of cheap and expensive rows)
+	void traceRows(int first, int step, glm::mat4 inverseViewProjection, glm::vec3 eye, int cameraRoom) {
+		std::mt19937 rng(samples * 7919 + first * 104729 + 1);	// different random numbers per frame and thread
+
+		for (int y = first; y < height; y += step) {
+			for (int x = 0; x < width; x++) {
+				// Random point inside the pixel (anti-aliasing, like smallpt's sub-pixel jitter),
+				// in normalized device coordinates
+				float ndcX = (x + uniformRandom(rng)) / width * 2.0f - 1.0f;
+				float ndcY = (y + uniformRandom(rng)) / height * 2.0f - 1.0f;
+
+				// Primary ray from the camera through that point. Un-projecting with
+				// inverse(projection * view) makes it line up exactly with the OpenGL image.
+				glm::vec4 farPoint = inverseViewProjection * glm::vec4(ndcX, ndcY, 1.0f, 1.0f);
+				TraceRay ray = { eye, glm::normalize(glm::vec3(farPoint) / farPoint.w - eye) };
+
+				// The traced texture is blended over the full-resolution OpenGL image. So that it
+				// does not blur the textures, diffuse surfaces store the light per unit albedo
+				// (alpha 1); composite.frag multiplies it by the textured albedo of the G-buffer.
+				// Mirror, glass and the lights store their final colour (alpha 0).
+				glm::vec4 value(0.0f);
+				TraceHit hit;
+				int hitRoom;
+				if (intersect(ray, cameraRoom, hit, hitRoom)) {
+					glm::vec3 L = shade(ray, hit, hitRoom, 0, rng, -1);
+					if (hit.light)
+						value = glm::vec4(L, 0.0f);
+					else {
+						L = glm::min(L, glm::vec3(traceClamp));
+						if (hit.material == DIFFUSE)
+							value = glm::vec4(L / hit.color, 1.0f);
+						else
+							value = glm::vec4(L, 0.0f);
+					}
+				}
+
+				int i = y * width + x;
+				sum[i] += value;
+				image[i] = sum[i] / (float)(samples + 1);
+			}
+		}
+	}
+
+	// Adds one sample per pixel using all the threads, then uploads the average to the texture
+	void traceFrame(glm::mat4 viewProjection, glm::vec3 eye) {
+		// The camera moved: the old samples belong to a different view, so start again
+		if (viewProjection != lastViewProjection) {
+			samples = 0;
+			std::fill(sum.begin(), sum.end(), glm::vec4(0.0f));
+			lastViewProjection = viewProjection;
+		}
+		int cameraRoom = roomAt(eye);
+		if (cameraRoom < 0) return;
+
+		glm::mat4 inverseViewProjection = glm::inverse(viewProjection);
+		std::vector<std::thread> threads;
+		for (int t = 0; t < numThreads; t++)
+			threads.push_back(std::thread(&PathTracer::traceRows, this, t, numThreads, inverseViewProjection, eye, cameraRoom));
+		for (size_t t = 0; t < threads.size(); t++)
+			threads[t].join();
+		samples++;
+
+		glBindTexture(GL_TEXTURE_2D, textureID);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_FLOAT, image.data());
+	}
+
+	void cleanup() {
+		glDeleteTextures(1, &textureID);
 	}
 };
 
@@ -1788,6 +2285,11 @@ int main(void)
 	// The jogging character (Lab 4)
 	MyBot bot;
 	bot.initialize(botProgramID, plasterTexture, botColor);
+
+	// The path tracer (P / L keys), at 1/2 or 1/3 of the window resolution
+	PathTracer tracer;
+	tracer.initialize(framebufferWidth / traceDivisor, framebufferHeight / traceDivisor);
+	float traceBlend = 0.0f;		// fades from 0 (OpenGL only) to 1 (path traced) and back
 	float botYaw = 0.0f;			// the way the character faces (degrees about Y, 0 = +Z)
 	bool botYawSet = false;
 	glm::vec3 lastBotPosition(0.0f);
@@ -1870,6 +2372,12 @@ int main(void)
 			generateWorld(blocks, spheres);
 		}
 
+		// The path tracer keeps its own copy of the rooms, updated with the OpenGL instances
+		if (rebuildTraceScene) {
+			tracer.buildScene(rooms, blocks, spheres);
+			rebuildTraceScene = false;
+		}
+
 		// ---- Animate the character ----
 		// Skeletal animation (the jogging clip), and object movement along the lap
 		botTime += deltaTime;
@@ -1922,8 +2430,20 @@ int main(void)
 		spheres.render(vp, depthTexture);
 		bot.render(vp, depthTexture);
 
-		// ---- Passes 3+: SSAO, bloom and the composite onto the screen ----
-		post.render(projectionMatrix);
+		// ---- Path tracing on the CPU threads (the GPU works on the passes above meanwhile) ----
+		// The P / L keys fade the traced image in or out over half a second.
+		// L and P trace at different sizes: when the size changes, make the image again.
+		if (tracer.width != framebufferWidth / traceDivisor) {
+			tracer.cleanup();
+			tracer.initialize(framebufferWidth / traceDivisor, framebufferHeight / traceDivisor);
+		}
+		float traceTarget = pathTracingOn ? 1.0f : 0.0f;
+		traceBlend += glm::clamp(traceTarget - traceBlend, -2.0f * deltaTime, 2.0f * deltaTime);
+		if (traceBlend > 0.0f)
+			tracer.traceFrame(vp, cameraPosition);
+
+		// ---- Passes 3+: SSAO, bloom and the composite (with the traced image) onto the screen ----
+		post.render(projectionMatrix, tracer.textureID, tracer.samples > 0 ? traceBlend : 0.0f);
 
 		// FPS (and the room the camera is in) in the window title, updated every 2 seconds
 		fpsTime += deltaTime;
@@ -1931,6 +2451,8 @@ int main(void)
 		if (fpsTime > 2.0f) {
 			std::string title = "Tracing the Unbounded World | Room (" + std::to_string(originRoomX) + ", " + std::to_string(originRoomZ)
 				+ ") | FPS: " + std::to_string(int(frames / fpsTime + 0.5f));
+			if (traceBlend > 0.0f)
+				title += " | Path tracing: " + std::to_string(tracer.samples) + " samples per pixel";
 			glfwSetWindowTitle(window, title.c_str());
 			frames = 0;
 			fpsTime = 0.0f;
@@ -1956,6 +2478,7 @@ int main(void)
 	spheres.cleanup();
 	bot.cleanup();
 	post.cleanup();
+	tracer.cleanup();
 	glDeleteTextures(1, &floorTexture);
 	glDeleteTextures(1, &plasterTexture);
 	glDeleteProgram(roomProgramID);
@@ -1993,6 +2516,19 @@ static void key_callback(GLFWwindow *window, int key, int scancode, int action, 
 		showAO = !showAO;
 	if (key == GLFW_KEY_H && action == GLFW_PRESS)
 		shadowsOn = !shadowsOn;
+	// Path tracing: P at 1/2 resolution, L at 1/3 resolution. The same key again turns
+	// it off; the other key switches resolution and keeps it on.
+	if ((key == GLFW_KEY_P || key == GLFW_KEY_L) && action == GLFW_PRESS)
+	{
+		int divisor = (key == GLFW_KEY_P) ? 2 : 3;
+		if (pathTracingOn && traceDivisor == divisor)
+			pathTracingOn = false;
+		else
+		{
+			pathTracingOn = true;
+			traceDivisor = divisor;
+		}
+	}
 
 	if (key == GLFW_KEY_SPACE && action == GLFW_PRESS)
 	{

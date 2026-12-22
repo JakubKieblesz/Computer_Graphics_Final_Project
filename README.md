@@ -28,13 +28,17 @@ cd build
 | O | Toggle screen-space ambient occlusion (SSAO) |
 | V | Show the raw ambient occlusion buffer |
 | H | Toggle shadows |
+| P | Fade the path traced image (global illumination: mirror and glass spheres, colour bleeding, soft shadows) in or out, traced at half the window resolution (about 7 FPS). Hold the camera still and it converges. |
+| L | The same at 1/3 of the window resolution: softer, but about twice as fast (about 14 FPS) and quicker to converge. L/P switch between the two; the same key again turns it off. |
 | Space | Save the shadow map atlas (5×5 rooms) to `depth_light.png` |
 | Esc | Quit |
 
-The window title shows the frame rate and the grid coordinates of the room the camera is in.
+The window title shows the frame rate and the grid coordinates of the room the camera is in. While path tracing is on, it also shows the number of samples per pixel so far.
 
 ## Libraries and assets
 
 GLFW 3.1.2, glad (OpenGL 3.3 loader), GLM 0.9.7.1, stb (image writing) and tinygltf 2.9.3, all from the lab code base, in `external/`.
 
 The jogging character (`src/model/bot/`) is the glTF bot model and animation provided with Lab 4.
+
+The CPU path tracer follows the structure of smallpt by Kevin Beason (http://www.kevinbeason.com/smallpt/), as taught in Tutorial 8: the ray-sphere test, cosine-weighted diffuse bounces, mirror and glass (Fresnel, Russian roulette) and explicit light sampling. It was rewritten for this scene with rectangular lights, boxes and a room-grid acceleration structure.
