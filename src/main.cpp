@@ -98,7 +98,7 @@ const float lightHalfZ = 52.5f;
 
 // Post-processing settings (see struct PostProcessing)
 static float exposure = 20.0f;			// HDR colour multiplier before tone mapping (Lab 3's value)
-static float ambient = 0.02f;			// ambient light (before exposure): stands in for indirect light, set to match the path tracer
+static float ambient = 0.012f;			// ambient light (before exposure): stands in for indirect light, set to match the path tracer
 static float bloomThreshold = 2.0f;		// only the brightness above this (after exposure) glows
 static float bloomStrength = 0.5f;		// how much of the blurred glow is added back
 static int bloomBlurPasses = 4;			// each pass = one horizontal + one vertical Gaussian blur
@@ -164,74 +164,102 @@ static void saveDepthTexture(GLuint fbo, std::string filename) {
 }
 
 // ---------------------------------------------------------------------------
-// Procedural textures (made in code like the road texture in Lab 2, so no
-// image files are needed). Both are close to white, because the shader
-// multiplies them with the surface colour: albedo = color * texture.
+// Procedural patterns (made in code like the road texture in Lab 2, so no image
+// files are needed). They are the layers of one texture array, so every object
+// can pick its own pattern without binding another texture. Most are close to
+// white, because the shader multiplies them with the surface colour:
+// albedo = color * pattern.
 // ---------------------------------------------------------------------------
-static GLuint createTextureFromPixels(int N, std::vector<uint8_t> &px) {
+enum Pattern { PLASTER, CHESSBOARD, BRICKS, STRIPES, CHECKS, WOOD, numPatterns };
+const int patternSize = 512;						// pixels per side of one pattern
+static std::vector<uint8_t> patternPixels;			// all the patterns, RGB (the path tracer reads these too)
+
+// Smooth random blotches in [-1, 1]: a coarse G x G grid of random values, interpolated
+// (wrapping around at the edges, so the texture tiles)
+static float blotches(const std::vector<float> &grid, int G, int x, int y) {
+	float gx = (float)x / patternSize * G, gy = (float)y / patternSize * G;
+	int x0 = (int)gx % G, y0 = (int)gy % G;
+	int x1 = (x0 + 1) % G, y1 = (y0 + 1) % G;
+	float fx = gx - (int)gx, fy = gy - (int)gy;
+	float top = glm::mix(grid[y0 * G + x0], grid[y0 * G + x1], fx);
+	float bottom = glm::mix(grid[y1 * G + x0], grid[y1 * G + x1], fx);
+	return glm::mix(top, bottom, fy);
+}
+
+// Colour (0..255) of pixel (x, y) of a pattern. 'soft' is the blotch value there.
+static glm::vec3 patternPixel(int pattern, int x, int y, float soft) {
+	const int N = patternSize;
+
+	if (pattern == CHESSBOARD) {	// 2 x 2 squares: ivory and near-black, with a faint marble cloudiness
+		bool light = (x / (N / 2) + y / (N / 2)) % 2 == 0;
+		return light ? glm::vec3(240, 236, 222) + 12.0f * soft : glm::vec3(18, 17, 20) + 7.0f * soft;
+	}
+	if (pattern == BRICKS) {		// 4 rows of 2 bricks, every other row moved by half a brick
+		int row = y / (N / 4);
+		int shifted = (x + (row % 2) * (N / 4)) % N;
+		int brick = row * 2 + shifted / (N / 2);
+		if (y % (N / 4) < 8 || shifted % (N / 2) < 8) return glm::vec3(120.0f + 8.0f * soft);	// mortar
+		return glm::vec3(205.0f + (brick * 37 % 5) * 10.0f + 14.0f * soft);						// each brick a bit different
+	}
+	if (pattern == STRIPES) {		// 2 light and 2 dark vertical stripes, all equally wide
+		bool light = (x / (N / 4)) % 2 == 0;
+		return glm::vec3((light ? 240.0f : 165.0f) + 8.0f * soft);
+	}
+	if (pattern == CHECKS) {		// 2 x 2 squares in two shades, softer than the chessboard
+		bool light = (x / (N / 2) + y / (N / 2)) % 2 == 0;
+		return glm::vec3((light ? 240.0f : 165.0f) + 8.0f * soft);
+	}
+	if (pattern == WOOD) {			// 4 planks with wavy grain lines
+		int plank = x / (N / 4), inPlank = x % (N / 4);
+		if (inPlank < 5) return glm::vec3(70, 45, 28);				// gap between two planks
+		float grain = sinf(inPlank * 0.35f + 6.0f * soft + plank * 2.0f);
+		return glm::vec3(205, 145, 90) * (0.88f + 0.05f * plank * (plank % 2) + 0.08f * grain);
+	}
+	return glm::vec3(235.0f + 14.0f * soft);	// PLASTER: near white with soft blotches
+}
+
+// Makes all the patterns and uploads them as one texture array (one layer per pattern)
+static GLuint createPatternTexture() {
+	const int N = patternSize;
+	std::mt19937 rng(5);
+	std::uniform_real_distribution<float> noise(-1.0f, 1.0f);
+	patternPixels.resize(numPatterns * N * N * 3);
+
+	for (int p = 0; p < numPatterns; p++) {
+		const int G = 16;
+		std::vector<float> grid(G * G);
+		for (int i = 0; i < G * G; i++) grid[i] = noise(rng);
+		for (int y = 0; y < N; y++) {
+			for (int x = 0; x < N; x++) {
+				glm::vec3 c = patternPixel(p, x, y, blotches(grid, G, x, y)) + 4.0f * noise(rng);	// + fine grain
+				c = glm::clamp(c, 1.0f, 255.0f);	// never 0: the path tracer divides by the colour
+				for (int k = 0; k < 3; k++)
+					patternPixels[((p * N + y) * N + x) * 3 + k] = (uint8_t)c[k];
+			}
+		}
+	}
+
 	GLuint texture;
 	glGenTextures(1, &texture);
-	glBindTexture(GL_TEXTURE_2D, texture);
-	// To tile the texture over a big surface, we set wrapping to repeat
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+	// To tile the patterns over a big surface, we set wrapping to repeat
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, N, N, 0, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-	glGenerateMipmap(GL_TEXTURE_2D);
+	glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGB, N, N, numPatterns, 0, GL_RGB, GL_UNSIGNED_BYTE, patternPixels.data());
+	glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
 	return texture;
 }
 
-// Floor tiles: 2 x 2 tiles in a checker of two shades, with dark grout lines between them.
-static GLuint createFloorTexture() {
-	const int N = 512;
-	std::vector<uint8_t> px(N * N * 3);
-	std::mt19937 rng(3);
-	std::uniform_int_distribution<int> noise(-6, 6);
-	for (int y = 0; y < N; ++y) {
-		for (int x = 0; x < N; ++x) {
-			int tileX = x / (N / 2), tileY = y / (N / 2);	// which of the 2 x 2 tiles
-			int inX = x % (N / 2), inY = y % (N / 2);		// position inside the tile
-			int c = ((tileX + tileY) % 2 == 0) ? 245 : 205;	// checker
-			if (inX < 6 || inY < 6) c = 120;				// grout line along two edges of each tile
-			int n = noise(rng), i = (y * N + x) * 3;
-			px[i]     = (uint8_t)std::min(255, std::max(0, c + n));
-			px[i + 1] = (uint8_t)std::min(255, std::max(0, c + n));
-			px[i + 2] = (uint8_t)std::min(255, std::max(0, c - 8 + n));	// slightly warm
-		}
-	}
-	return createTextureFromPixels(N, px);
-}
-
-// Wall plaster: near white with soft blotches (two layers of noise at different scales).
-static GLuint createPlasterTexture() {
-	const int N = 256;
-	const int G = 16;	// coarse noise grid, smoothly interpolated
-	std::mt19937 rng(5);
-	std::uniform_int_distribution<int> coarseNoise(-14, 14);
-	std::uniform_int_distribution<int> fineNoise(-5, 5);
-	std::vector<int> coarse(G * G);
-	for (int i = 0; i < G * G; ++i) coarse[i] = coarseNoise(rng);
-
-	std::vector<uint8_t> px(N * N * 3);
-	for (int y = 0; y < N; ++y) {
-		for (int x = 0; x < N; ++x) {
-			// Bilinear interpolation of the coarse grid (wrapping, so the texture tiles)
-			float gx = (float)x / N * G, gy = (float)y / N * G;
-			int x0 = (int)gx, y0 = (int)gy;
-			float fx = gx - x0, fy = gy - y0;
-			int x1 = (x0 + 1) % G, y1 = (y0 + 1) % G;
-			float top = coarse[y0 * G + x0] * (1 - fx) + coarse[y0 * G + x1] * fx;
-			float bottom = coarse[y1 * G + x0] * (1 - fx) + coarse[y1 * G + x1] * fx;
-			float blotch = top * (1 - fy) + bottom * fy;
-
-			int c = 235 + (int)blotch + fineNoise(rng);
-			int i = (y * N + x) * 3;
-			px[i] = px[i + 1] = px[i + 2] = (uint8_t)std::min(255, std::max(0, c));
-		}
-	}
-	return createTextureFromPixels(N, px);
+// The same texture lookup on the CPU, for the path tracer (nearest pixel, repeating)
+static glm::vec3 patternColor(int pattern, glm::vec2 uv) {
+	const int N = patternSize;
+	int x = (int)((uv.x - floorf(uv.x)) * N) % N;
+	int y = (int)((uv.y - floorf(uv.y)) * N) % N;
+	const uint8_t *p = &patternPixels[((pattern * N + y) * N + x) * 3];
+	return glm::vec3(p[0], p[1], p[2]) / 255.0f;
 }
 
 // Uniforms shared by every object drawn with room.frag (lighting, shadows, fog).
@@ -255,8 +283,8 @@ static void setSceneUniforms(GLuint programID, glm::mat4 vp, GLuint shadowTextur
 	glBindTexture(GL_TEXTURE_2D, shadowTexture);
 	glUniform1i(glGetUniformLocation(programID, "shadowMap"), 0);
 
-	// Surface texture is on texture unit 1
-	glUniform1i(glGetUniformLocation(programID, "textureSampler"), 1);
+	// The surface patterns (a texture array) are on texture unit 1, bound once in main()
+	glUniform1i(glGetUniformLocation(programID, "patterns"), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +310,10 @@ const glm::vec3 wallPairs[numWallPairs][2] = {
 };
 const int numSphereColors = 4;
 const glm::vec3 sphereColors[numSphereColors] = { red, blue, yellow, cyan };
-// Mirror and glass spheres: OpenGL draws them as plain light grey / light cyan spheres.
+// Wall patterns to choose from, one per room (room (0, 0) keeps the plain Cornell box walls)
+const int numWallPatterns = 3;
+const int wallPatterns[numWallPatterns] = { BRICKS, STRIPES, CHECKS };
+// Mirror and glass objects: OpenGL draws them in plain light grey / light cyan.
 // The path tracer recognises these colours and renders them as a real mirror and glass.
 const glm::vec3 mirrorColor(0.9f, 0.9f, 0.9f);
 const glm::vec3 glassColor(0.75f, 0.9f, 0.9f);
@@ -307,6 +338,7 @@ struct RoomInfo {
 	glm::vec3 offset;		// centre of the room on the floor, relative to the origin room
 	glm::vec3 leftColor;	// colour of the left (-x) wall
 	glm::vec3 rightColor;	// colour of the right (+x) wall
+	int wallPattern;		// pattern on all four walls
 };
 
 // Model matrix of a block standing on the floor: unit cube scaled to its size, rotated about Y
@@ -332,9 +364,9 @@ struct Room {
 	std::vector<GLfloat> uv_buffer_data;
 	std::vector<GLuint> index_buffer_data;
 
-	// The mesh is drawn in five parts (index ranges), so each part can have its own
-	// texture, colour or emission: floor | ceiling, front/back walls | light panel | left wall | right wall
-	int floorEnd, plainEnd, lightEnd, leftWallEnd;
+	// The mesh is drawn in parts (index ranges), so each part can have its own pattern,
+	// colour or emission: floor | ceiling | light panel | front/back walls | left wall | right wall
+	int floorEnd, ceilingEnd, lightEnd, whiteWallsEnd, leftWallEnd;
 
 	// OpenGL buffers
 	GLuint vertexArrayID;
@@ -343,10 +375,6 @@ struct Room {
 	GLuint normalBufferID;
 	GLuint uvBufferID;
 	GLuint indexBufferID;
-
-	// Textures
-	GLuint floorTextureID;
-	GLuint wallTextureID;
 
 	GLuint programID;
 
@@ -425,16 +453,19 @@ struct Room {
 		addQuad(glm::vec3(-s, 0, -s), glm::vec3(s, 0, -s), glm::vec3(s, 0, s), glm::vec3(-s, 0, s), glm::vec3(0, 1, 0), white);
 		floorEnd = (int)index_buffer_data.size();
 
-		// Ceiling, back and front walls (always white)
+		// Ceiling
 		addQuad(glm::vec3(-s, h, -s), glm::vec3(s, h, -s), glm::vec3(s, h, s), glm::vec3(-s, h, s), glm::vec3(0, -1, 0), white);
-		addWallWithDoor(glm::vec3(-s, 0, -s), glm::vec3(1, 0, 0), glm::vec3(0, 0, 1), white);	// back wall (z = -s)
-		addWallWithDoor(glm::vec3(s, 0, s), glm::vec3(-1, 0, 0), glm::vec3(0, 0, -1), white);	// front wall (z = +s)
-		plainEnd = (int)index_buffer_data.size();
+		ceilingEnd = (int)index_buffer_data.size();
 
 		// Light panel (drawn with emission, so it glows)
 		float lx = lightHalfX, lz = lightHalfZ;
 		addQuad(glm::vec3(-lx, h - 1, -lz), glm::vec3(lx, h - 1, -lz), glm::vec3(lx, h - 1, lz), glm::vec3(-lx, h - 1, lz), glm::vec3(0, -1, 0), one);
 		lightEnd = (int)index_buffer_data.size();
+
+		// Back and front walls (always white)
+		addWallWithDoor(glm::vec3(-s, 0, -s), glm::vec3(1, 0, 0), glm::vec3(0, 0, 1), white);	// back wall (z = -s)
+		addWallWithDoor(glm::vec3(s, 0, s), glm::vec3(-1, 0, 0), glm::vec3(0, 0, -1), white);	// front wall (z = +s)
+		whiteWallsEnd = (int)index_buffer_data.size();
 
 		// Left and right walls (coloured per room)
 		addWallWithDoor(glm::vec3(-s, 0, s), glm::vec3(0, 0, -1), glm::vec3(1, 0, 0), one);	// left wall (x = -s)
@@ -442,11 +473,9 @@ struct Room {
 		addWallWithDoor(glm::vec3(s, 0, -s), glm::vec3(0, 0, 1), glm::vec3(-1, 0, 0), one);	// right wall (x = +s)
 	}
 
-	void initialize(GLuint program, GLuint floorTexture, GLuint wallTexture) {
+	void initialize(GLuint program) {
 		buildGeometry();
 		programID = program;
-		floorTextureID = floorTexture;
-		wallTextureID = wallTexture;
 
 		// Create a vertex array object
 		glGenVertexArrays(1, &vertexArrayID);
@@ -513,28 +542,30 @@ struct Room {
 		glm::vec3 one(1.0f);
 		glm::vec3 zero(0.0f);
 
-		glActiveTexture(GL_TEXTURE1);
+		GLuint patternID = glGetUniformLocation(programID, "pattern");
+
 		for (size_t i = 0; i < rooms.size(); i++) {
 			glUniform3fv(roomOffsetID, 1, &rooms[i].offset[0]);
-
-			// Floor with the tile texture
-			glBindTexture(GL_TEXTURE_2D, floorTextureID);
 			glUniform3fv(tintID, 1, &one[0]);
 			glUniform3fv(emissionID, 1, &zero[0]);
-			drawRange(0, floorEnd);
 
-			// Everything else with the plaster texture
-			glBindTexture(GL_TEXTURE_2D, wallTextureID);
-			drawRange(floorEnd, plainEnd);
+			// Chessboard floor (8 x 8 squares per room, like a real board) and plaster ceiling
+			glUniform1f(patternID, (float)CHESSBOARD);
+			drawRange(0, floorEnd);
+			glUniform1f(patternID, (float)PLASTER);
+			drawRange(floorEnd, ceilingEnd);
 			glUniform3fv(emissionID, 1, &lightPanelEmission[0]);	// the light panel glows
-			drawRange(plainEnd, lightEnd);
+			drawRange(ceilingEnd, lightEnd);
 			glUniform3fv(emissionID, 1, &zero[0]);
+
+			// Walls with this room's pattern and colours
+			glUniform1f(patternID, (float)rooms[i].wallPattern);
+			drawRange(lightEnd, whiteWallsEnd);
 			glUniform3fv(tintID, 1, &rooms[i].leftColor[0]);
-			drawRange(lightEnd, leftWallEnd);
+			drawRange(whiteWallsEnd, leftWallEnd);
 			glUniform3fv(tintID, 1, &rooms[i].rightColor[0]);
 			drawRange(leftWallEnd, (int)index_buffer_data.size());
 		}
-		glActiveTexture(GL_TEXTURE0);
 
 		glDisableVertexAttribArray(0);
 		glDisableVertexAttribArray(1);
@@ -554,42 +585,60 @@ struct Room {
 
 // ---------------------------------------------------------------------------
 // Foreground objects drawn with instancing: one mesh (a block or a sphere)
-// and a list of per-instance model matrices and colours. All the blocks in
+// and a list of per-instance model matrices, colours and patterns. All the blocks in
 // all 81 rooms are drawn with a single glDrawElementsInstanced call.
 // ---------------------------------------------------------------------------
 struct InstancedMesh {
 	std::vector<GLfloat> vertex_buffer_data;
 	std::vector<GLfloat> normal_buffer_data;
+	std::vector<GLfloat> uv_buffer_data;
 	std::vector<GLuint> index_buffer_data;
 
 	// Per-instance data, refilled whenever the camera moves into another room
 	std::vector<glm::mat4> instanceModels;
-	std::vector<glm::vec3> instanceColors;
+	std::vector<glm::vec4> instanceColors;	// rgb = colour, a = pattern (layer of the texture array)
 
 	// OpenGL buffers
 	GLuint vertexArrayID;
 	GLuint vertexBufferID;
 	GLuint normalBufferID;
+	GLuint uvBufferID;
 	GLuint indexBufferID;
 	GLuint modelBufferID;
 	GLuint colorBufferID;
 
-	GLuint textureID;
+	bool scaleUV;		// true for blocks: the pattern keeps its size on big and small blocks
 	GLuint programID;
 
-	void addVertex(glm::vec3 p, glm::vec3 normal) {
+	void addVertex(glm::vec3 p, glm::vec3 normal, glm::vec2 uv) {
 		vertex_buffer_data.push_back(p.x);
 		vertex_buffer_data.push_back(p.y);
 		vertex_buffer_data.push_back(p.z);
 		normal_buffer_data.push_back(normal.x);
 		normal_buffer_data.push_back(normal.y);
 		normal_buffer_data.push_back(normal.z);
+		uv_buffer_data.push_back(uv.x);
+		uv_buffer_data.push_back(uv.y);
+	}
+
+	// Texture coordinates of a point on the unit block: planar mapping, as for the room
+	static glm::vec2 blockUV(glm::vec3 p, glm::vec3 normal) {
+		if (fabs(normal.y) > 0.5f) return glm::vec2(p.x, p.z);
+		if (fabs(normal.x) > 0.5f) return glm::vec2(p.z, p.y);
+		return glm::vec2(p.x, p.y);
+	}
+
+	// Texture coordinates of a point on the unit sphere: the pattern goes 4 times around
+	// it (longitude) and 2 times from top to bottom (latitude)
+	static glm::vec2 sphereUV(float longitude, float latitude) {
+		return glm::vec2(4.0f * longitude / (2.0f * (float)M_PI), 2.0f * latitude / (float)M_PI);
 	}
 
 	// Quad with the winding fixed to match the normal (same idea as Room::addQuad)
 	void addQuad(glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d, glm::vec3 normal) {
 		GLuint start = (GLuint)(vertex_buffer_data.size() / 3);
-		addVertex(a, normal); addVertex(b, normal); addVertex(c, normal); addVertex(d, normal);
+		addVertex(a, normal, blockUV(a, normal)); addVertex(b, normal, blockUV(b, normal));
+		addVertex(c, normal, blockUV(c, normal)); addVertex(d, normal, blockUV(d, normal));
 		if (glm::dot(glm::cross(b - a, c - a), normal) > 0.0f) {
 			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 1); index_buffer_data.push_back(start + 2);
 			index_buffer_data.push_back(start); index_buffer_data.push_back(start + 2); index_buffer_data.push_back(start + 3);
@@ -602,6 +651,7 @@ struct InstancedMesh {
 	// Unit block standing on the floor: x and z in [-0.5, 0.5], y in [0, 1].
 	// No bottom face, because it is never seen.
 	void buildBlock() {
+		scaleUV = true;
 		glm::vec3 p[8] = {
 			glm::vec3(-0.5f, 0, -0.5f), glm::vec3(0.5f, 0, -0.5f), glm::vec3(0.5f, 0, 0.5f), glm::vec3(-0.5f, 0, 0.5f),	// bottom
 			glm::vec3(-0.5f, 1, -0.5f), glm::vec3(0.5f, 1, -0.5f), glm::vec3(0.5f, 1, 0.5f), glm::vec3(-0.5f, 1, 0.5f)		// top
@@ -616,12 +666,13 @@ struct InstancedMesh {
 	// Unit sphere (radius 1) made of stacks (latitude) and slices (longitude).
 	// For a sphere centred on the origin the normal is just the position.
 	void buildSphere(int stacks, int slices) {
+		scaleUV = false;
 		for (int i = 0; i <= stacks; i++) {
 			float phi = (float)M_PI * i / stacks;				// 0 at the top, pi at the bottom
 			for (int j = 0; j <= slices; j++) {
 				float theta = 2.0f * (float)M_PI * j / slices;	// around the y axis
 				glm::vec3 p(sin(phi) * cos(theta), cos(phi), sin(phi) * sin(theta));
-				addVertex(p, p);
+				addVertex(p, p, sphereUV(theta, phi));
 			}
 		}
 		for (int i = 0; i < stacks; i++) {
@@ -635,9 +686,8 @@ struct InstancedMesh {
 		}
 	}
 
-	void initialize(GLuint program, GLuint texture) {
+	void initialize(GLuint program) {
 		programID = program;
-		textureID = texture;
 
 		glGenVertexArrays(1, &vertexArrayID);
 		glBindVertexArray(vertexArrayID);
@@ -654,6 +704,10 @@ struct InstancedMesh {
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 		glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_buffer_data.size() * sizeof(GLuint), index_buffer_data.data(), GL_STATIC_DRAW);
 
+		glGenBuffers(1, &uvBufferID);
+		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
+		glBufferData(GL_ARRAY_BUFFER, uv_buffer_data.size() * sizeof(GLfloat), uv_buffer_data.data(), GL_STATIC_DRAW);
+
 		// Instance buffers are filled later by updateInstances()
 		glGenBuffers(1, &modelBufferID);
 		glGenBuffers(1, &colorBufferID);
@@ -664,7 +718,7 @@ struct InstancedMesh {
 		glBindBuffer(GL_ARRAY_BUFFER, modelBufferID);
 		glBufferData(GL_ARRAY_BUFFER, instanceModels.size() * sizeof(glm::mat4), instanceModels.data(), GL_DYNAMIC_DRAW);
 		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
-		glBufferData(GL_ARRAY_BUFFER, instanceColors.size() * sizeof(glm::vec3), instanceColors.data(), GL_DYNAMIC_DRAW);
+		glBufferData(GL_ARRAY_BUFFER, instanceColors.size() * sizeof(glm::vec4), instanceColors.data(), GL_DYNAMIC_DRAW);
 	}
 
 	void render(glm::mat4 vp, GLuint shadowTexture) {
@@ -682,10 +736,14 @@ struct InstancedMesh {
 		glBindBuffer(GL_ARRAY_BUFFER, normalBufferID);
 		glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, 0, 0);
 
-		// Per-instance colour: the divisor of 1 means "advance once per instance, not per vertex"
+		glEnableVertexAttribArray(3);
+		glBindBuffer(GL_ARRAY_BUFFER, uvBufferID);
+		glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 0, 0);
+
+		// Per-instance colour and pattern: the divisor of 1 means "advance once per instance, not per vertex"
 		glEnableVertexAttribArray(1);
 		glBindBuffer(GL_ARRAY_BUFFER, colorBufferID);
-		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, 0);
+		glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, 0);
 		glVertexAttribDivisor(1, 1);
 
 		// Per-instance model matrix: a mat4 attribute takes 4 locations (one vec4 column each)
@@ -699,9 +757,7 @@ struct InstancedMesh {
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBufferID);
 
 		setSceneUniforms(programID, vp, shadowTexture);
-		glActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D, textureID);
-		glActiveTexture(GL_TEXTURE0);
+		glUniform1i(glGetUniformLocation(programID, "scaleUV"), scaleUV ? 1 : 0);
 
 		// One draw call for all instances
 		glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)index_buffer_data.size(), GL_UNSIGNED_INT, (void*)0, (GLsizei)instanceModels.size());
@@ -709,12 +765,14 @@ struct InstancedMesh {
 		glDisableVertexAttribArray(0);
 		glDisableVertexAttribArray(1);
 		glDisableVertexAttribArray(2);
+		glDisableVertexAttribArray(3);
 		for (int c = 0; c < 4; c++) glDisableVertexAttribArray(4 + c);
 	}
 
 	void cleanup() {
 		glDeleteBuffers(1, &vertexBufferID);
 		glDeleteBuffers(1, &normalBufferID);
+		glDeleteBuffers(1, &uvBufferID);
 		glDeleteBuffers(1, &indexBufferID);
 		glDeleteBuffers(1, &modelBufferID);
 		glDeleteBuffers(1, &colorBufferID);
@@ -737,7 +795,6 @@ struct MyBot {
 	GLuint jointMatricesID;
 	GLuint tintID;
 	GLuint programID;
-	GLuint textureID;
 
 	glm::mat4 modelMatrix;	// where the character is in the world (set every frame by main)
 	glm::vec3 color;
@@ -1070,9 +1127,8 @@ struct MyBot {
 		return res;
 	}
 
-	void initialize(GLuint program, GLuint texture, glm::vec3 botColor) {
+	void initialize(GLuint program, glm::vec3 botColor) {
 		programID = program;
-		textureID = texture;
 		color = botColor;
 		modelMatrix = glm::mat4(1.0f);
 
@@ -1239,9 +1295,6 @@ struct MyBot {
 		// The path tracer does not trace the animated character, so mark its pixels in the
 		// G-buffer: the composite then keeps the OpenGL colour there
 		glUniform1i(glGetUniformLocation(programID, "rasterOnly"), 1);
-		glActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D, textureID);
-		glActiveTexture(GL_TEXTURE0);
 
 		// Set joint matrices for skinning
 		if (!skinObjects.empty() && !skinObjects[0].jointMatrices.empty()) {
@@ -1328,6 +1381,7 @@ static void renderShadowTile(int tx, int tz, Room &room, InstancedMesh &blocks, 
 	std::vector<RoomInfo> shadowRoom(1);
 	shadowRoom[0].offset = glm::vec3((tx - shadowRadius) * roomSize, 0.0f, (tz - shadowRadius) * roomSize);
 	shadowRoom[0].leftColor = shadowRoom[0].rightColor = glm::vec3(1.0f);
+	shadowRoom[0].wallPattern = PLASTER;	// (only the depth matters here)
 	room.render(lightSpaceMatrix, 0, shadowRoom);
 	blocks.render(lightSpaceMatrix, 0);
 	spheres.render(lightSpaceMatrix, 0);
@@ -1347,6 +1401,17 @@ static void markCharacterTiles(glm::vec3 position, float radius, bool redraw[]) 
 	}
 }
 
+// Picks the look of a block at random: mirror, glass, or one of three patterned materials.
+// Returned as (rgb colour, pattern), the format of InstancedMesh::instanceColors.
+static glm::vec4 randomBlockLook(std::mt19937 &rng) {
+	int kind = rng() % 6;
+	if (kind == 0) return glm::vec4(mirrorColor, PLASTER);
+	if (kind == 1) return glm::vec4(glassColor, PLASTER);
+	if (kind == 2) return glm::vec4(orange, BRICKS);
+	if (kind == 3) return glm::vec4(white, CHECKS);
+	return glm::vec4(white, WOOD);
+}
+
 // Fills in one room's wall colours, blocks and sphere from its world grid coordinates
 // (gx, gz). 'offset' is where the room is drawn, relative to the origin room.
 static void generateRoom(int gx, int gz, glm::vec3 offset, InstancedMesh &blocks, InstancedMesh &spheres) {
@@ -1357,20 +1422,23 @@ static void generateRoom(int gx, int gz, glm::vec3 offset, InstancedMesh &blocks
 	if (gx == 0 && gz == 0) {
 		info.leftColor = red;
 		info.rightColor = green;
+		info.wallPattern = PLASTER;
 		rooms.push_back(info);
 		blocks.instanceModels.push_back(blockMatrix(offset + glm::vec3(92.5f, 0.0f, 111.0f), glm::vec3(166.0f, 165.0f, 166.0f), -16.7f));	// short block
-		blocks.instanceColors.push_back(white);
+		blocks.instanceColors.push_back(glm::vec4(white, WOOD));
 		blocks.instanceModels.push_back(blockMatrix(offset + glm::vec3(-90.5f, 0.0f, -71.0f), glm::vec3(166.0f, 330.0f, 166.0f), 17.2f));	// tall block
-		blocks.instanceColors.push_back(white);
+		blocks.instanceColors.push_back(glm::vec4(mirrorColor, PLASTER));
 		return;
 	}
 
 	// The same room coordinates always give the same seed, so the same content
 	std::mt19937 rng(hashRoom(gx, gz));
+	std::mt19937 lookRng(hashRoom(gx, gz) + 1);	// a second generator for the patterns and block materials
 
 	int pair = rng() % numWallPairs;
 	info.leftColor = wallPairs[pair][0];
 	info.rightColor = wallPairs[pair][1];
+	info.wallPattern = wallPatterns[lookRng() % numWallPatterns];
 	rooms.push_back(info);
 
 	// Objects go in the four corners (quadrants) of the room, so the cross-shaped path
@@ -1387,7 +1455,7 @@ static void generateRoom(int gx, int gz, glm::vec3 offset, InstancedMesh &blocks
 		float height = randomRange(rng, 80.0f, 300.0f);
 		float angle = randomRange(rng, 0.0f, 90.0f);
 		blocks.instanceModels.push_back(blockMatrix(position, glm::vec3(width, height, width), angle));
-		blocks.instanceColors.push_back(white);
+		blocks.instanceColors.push_back(randomBlockLook(lookRng));
 	}
 
 	// Most rooms also get a sphere in a free quadrant (numBlocks is at most 3, so one is left)
@@ -1402,9 +1470,12 @@ static void generateRoom(int gx, int gz, glm::vec3 offset, InstancedMesh &blocks
 
 		// Material: coloured (diffuse), mirror or glass (see mirrorColor / glassColor)
 		int kind = rng() % 3;
-		if (kind == 0)      spheres.instanceColors.push_back(sphereColors[rng() % numSphereColors]);
-		else if (kind == 1) spheres.instanceColors.push_back(mirrorColor);
-		else                spheres.instanceColors.push_back(glassColor);
+		if (kind == 0) {
+			glm::vec3 color = sphereColors[rng() % numSphereColors];
+			spheres.instanceColors.push_back(glm::vec4(color, lookRng() % 2 ? STRIPES : CHESSBOARD));
+		}
+		else if (kind == 1) spheres.instanceColors.push_back(glm::vec4(mirrorColor, PLASTER));
+		else                spheres.instanceColors.push_back(glm::vec4(glassColor, PLASTER));
 	}
 }
 
@@ -1706,8 +1777,8 @@ struct PostProcessing {
 //   - diffuse surfaces: a cosine-weighted random bounce (diffuse interreflection,
 //     i.e. colour bleeding) plus explicit sampling of the room's area light
 //     (soft shadows)
-//   - mirror spheres: perfect reflection
-//   - glass spheres: refraction with Fresnel reflection (smallpt's REFR)
+//   - mirror spheres and blocks: perfect reflection
+//   - glass spheres and blocks: refraction with Fresnel reflection (smallpt's REFR)
 // Every frame each pixel gets one more sample (path), and the average of all the
 // samples so far is shown (progressive accumulation). When the camera moves, the
 // average starts again. The image is traced at a reduced resolution by several
@@ -1722,7 +1793,7 @@ struct PostProcessing {
 
 static int traceDivisor = 2;			// trace at 1/2 of the window size in x and y (P key, sharper) or 1/3 (L key, about twice as fast)
 const float traceEpsilon = 0.05f;		// hits closer than this are ignored (the surface the ray starts on)
-const float traceClamp = 0.25f;			// largest radiance one sample may add (removes rare "fireflies")
+const float traceClamp = 0.3f;			// most light one sample may add (removes rare "fireflies")
 
 enum TraceMaterial { DIFFUSE, MIRROR, GLASS };	// smallpt's Refl_t { DIFF, SPEC, REFR }
 
@@ -1734,6 +1805,7 @@ struct TraceSphere {
 	glm::vec3 center;
 	float radius;
 	glm::vec3 color;
+	int pattern;
 	TraceMaterial material;
 };
 
@@ -1742,13 +1814,17 @@ struct TraceSphere {
 struct TraceBlock {
 	glm::mat4 inverseModel;		// world -> block space
 	glm::mat3 normalMatrix;		// block-space normal -> world normal: transpose(inverse(M))
+	glm::vec3 size;				// world size, to scale the pattern like object.vert does
 	glm::vec3 color;
+	int pattern;
+	TraceMaterial material;
 };
 
 // One cell of the grid: a room's wall colours and the objects inside it
 struct TraceRoom {
 	glm::vec3 offset;
 	glm::vec3 leftColor, rightColor;
+	int wallPattern;
 	std::vector<TraceBlock> blocks;
 	std::vector<TraceSphere> spheres;
 };
@@ -1758,9 +1834,21 @@ struct TraceHit {
 	float t;
 	glm::vec3 normal;		// outwards for objects, into the room for walls
 	glm::vec3 color;
+	int pattern;			// pattern on the surface and the texture coordinates there; intersect()
+	glm::vec2 uv;			// multiplies the colour of a diffuse surface by it
 	TraceMaterial material;
 	bool light;				// hit a ceiling light panel
 };
+
+// The material of an object, recognised by its colour. Mirror and glass get smallpt's
+// reflectance of 0.999 instead of the light colour that OpenGL draws them with.
+static TraceMaterial traceMaterial(glm::vec3 &color) {
+	TraceMaterial material = DIFFUSE;
+	if (color == mirrorColor) material = MIRROR;
+	if (color == glassColor) material = GLASS;
+	if (material != DIFFUSE) color = glm::vec3(0.999f);
+	return material;
+}
 
 // Uniform random number in [0, 1), from the top 24 bits of the generator
 static float uniformRandom(std::mt19937 &rng) {
@@ -1819,6 +1907,7 @@ struct PathTracer {
 			traceRooms[index].offset = rooms[i].offset;
 			traceRooms[index].leftColor = rooms[i].leftColor;
 			traceRooms[index].rightColor = rooms[i].rightColor;
+			traceRooms[index].wallPattern = rooms[i].wallPattern;
 		}
 
 		// Each object goes into the room its position is in
@@ -1827,7 +1916,10 @@ struct PathTracer {
 			TraceBlock block;
 			block.inverseModel = glm::inverse(model);
 			block.normalMatrix = glm::transpose(glm::mat3(block.inverseModel));
-			block.color = blocks.instanceColors[i];
+			block.size = glm::vec3(glm::length(model[0]), glm::length(model[1]), glm::length(model[2]));
+			block.color = glm::vec3(blocks.instanceColors[i]);
+			block.pattern = (int)blocks.instanceColors[i].a;
+			block.material = traceMaterial(block.color);
 			traceRooms[roomAt(glm::vec3(model[3]))].blocks.push_back(block);
 		}
 		for (size_t i = 0; i < spheres.instanceModels.size(); i++) {
@@ -1835,10 +1927,9 @@ struct PathTracer {
 			TraceSphere sphere;
 			sphere.center = glm::vec3(model[3]);
 			sphere.radius = glm::length(glm::vec3(model[0]));
-			sphere.color = spheres.instanceColors[i];
-			sphere.material = DIFFUSE;
-			if (sphere.color == mirrorColor) { sphere.material = MIRROR; sphere.color = glm::vec3(0.999f); }	// smallpt's values
-			if (sphere.color == glassColor)  { sphere.material = GLASS;  sphere.color = glm::vec3(0.999f); }
+			sphere.color = glm::vec3(spheres.instanceColors[i]);
+			sphere.pattern = (int)spheres.instanceColors[i].a;
+			sphere.material = traceMaterial(sphere.color);
 			traceRooms[roomAt(sphere.center)].spheres.push_back(sphere);
 		}
 		samples = 0;
@@ -1859,7 +1950,8 @@ struct PathTracer {
 
 	// Ray-box "slab" test in the block's own space, where it is the axis-aligned unit block.
 	// The direction is not normalised there, which keeps t the same as in world space.
-	static bool intersectBlock(const TraceBlock &b, const TraceRay &r, float &t, glm::vec3 &normal) {
+	// 'uv' returns the texture coordinates of the hit point, the same ones object.vert computes.
+	static bool intersectBlock(const TraceBlock &b, const TraceRay &r, float &t, glm::vec3 &normal, glm::vec2 &uv) {
 		glm::vec3 o = glm::vec3(b.inverseModel * glm::vec4(r.o, 1.0f));
 		glm::vec3 d = glm::mat3(b.inverseModel) * r.d;
 		glm::vec3 boxMin(-0.5f, 0.0f, -0.5f), boxMax(0.5f, 1.0f, 0.5f);
@@ -1867,7 +1959,7 @@ struct PathTracer {
 		// For each axis, the ray is between the two faces for t in [t0, t1]. It is inside the
 		// box where all three intervals overlap: [largest t0, smallest t1].
 		float tNear = -1e30f, tFar = 1e30f;
-		int axis = 0;
+		int axis = 0, farAxis = 0;
 		for (int a = 0; a < 3; a++) {
 			if (fabs(d[a]) < 1e-9f) {	// parallel to these faces: must already be between them
 				if (o[a] < boxMin[a] || o[a] > boxMax[a]) return false;
@@ -1877,15 +1969,25 @@ struct PathTracer {
 			float t1 = (boxMax[a] - o[a]) / d[a];
 			if (t0 > t1) std::swap(t0, t1);
 			if (t0 > tNear) { tNear = t0; axis = a; }
-			if (t1 < tFar) tFar = t1;
+			if (t1 < tFar) { tFar = t1; farAxis = a; }
 		}
-		if (tNear > tFar || tNear < traceEpsilon) return false;	// missed, or the box is behind the ray
+		if (tNear > tFar || tFar < traceEpsilon) return false;	// missed, or the box is behind the ray
 
-		// The face entered is on the axis of tNear, facing against the ray
 		glm::vec3 n(0.0f);
-		n[axis] = d[axis] > 0.0f ? -1.0f : 1.0f;
+		if (tNear >= traceEpsilon) {
+			// The face entered is on the axis of tNear, facing against the ray
+			t = tNear;
+			n[axis] = d[axis] > 0.0f ? -1.0f : 1.0f;
+		} else {
+			// The ray starts inside the block. That only happens in glass, where it hits the face
+			// it leaves through. The block stands on the floor, so there is no bottom face to
+			// leave through: the ray hits the floor itself.
+			if (b.material != GLASS || (farAxis == 1 && d.y < 0.0f)) return false;
+			t = tFar;
+			n[farAxis] = d[farAxis] > 0.0f ? 1.0f : -1.0f;
+		}
 		normal = glm::normalize(b.normalMatrix * n);
-		t = tNear;
+		uv = InstancedMesh::blockUV((o + t * d) * b.size, n) / textureTileSize;
 		return true;
 	}
 
@@ -1912,6 +2014,8 @@ struct PathTracer {
 				hit.t = t;
 				hit.normal = glm::vec3(0.0f, r.d.y < 0.0f ? 1.0f : -1.0f, 0.0f);
 				hit.color = white;
+				hit.pattern = r.d.y < 0.0f ? CHESSBOARD : PLASTER;
+				hit.uv = glm::vec2(p.x, p.z) / textureTileSize;
 				hit.material = DIFFUSE;
 				hit.light = false;
 			}
@@ -1939,6 +2043,8 @@ struct PathTracer {
 				hit.t = t;
 				hit.normal = glm::vec3(r.d.x > 0.0f ? -1.0f : 1.0f, 0.0f, 0.0f);
 				hit.color = r.d.x > 0.0f ? room.rightColor : room.leftColor;
+				hit.pattern = room.wallPattern;
+				hit.uv = glm::vec2(p.z, p.y) / textureTileSize;
 				hit.material = DIFFUSE;
 				hit.light = false;
 			}
@@ -1950,6 +2056,8 @@ struct PathTracer {
 				hit.t = t;
 				hit.normal = glm::vec3(0.0f, 0.0f, r.d.z > 0.0f ? -1.0f : 1.0f);
 				hit.color = white;
+				hit.pattern = room.wallPattern;
+				hit.uv = glm::vec2(p.x, p.y) / textureTileSize;
 				hit.material = DIFFUSE;
 				hit.light = false;
 			}
@@ -1959,11 +2067,15 @@ struct PathTracer {
 		for (size_t i = 0; i < room.blocks.size(); i++) {
 			float t;
 			glm::vec3 n;
-			if (intersectBlock(room.blocks[i], r, t, n) && t < hit.t) {
+			glm::vec2 uv;
+			const TraceBlock &block = room.blocks[i];
+			if (intersectBlock(block, r, t, n, uv) && t < hit.t) {
 				hit.t = t;
 				hit.normal = n;
-				hit.color = room.blocks[i].color;
-				hit.material = DIFFUSE;
+				hit.color = block.color;
+				hit.pattern = block.pattern;
+				hit.uv = uv;
+				hit.material = block.material;
 				hit.light = false;
 			}
 		}
@@ -1974,6 +2086,8 @@ struct PathTracer {
 				hit.t = t;
 				hit.normal = glm::normalize(r.o + t * r.d - sphere.center);
 				hit.color = sphere.color;
+				hit.pattern = sphere.pattern;
+				hit.uv = InstancedMesh::sphereUV(atan2(hit.normal.z, hit.normal.x), acos(glm::clamp(hit.normal.y, -1.0f, 1.0f)));
 				hit.material = sphere.material;
 				hit.light = false;
 			}
@@ -1990,6 +2104,8 @@ struct PathTracer {
 			int index = gx * gridSize + gz;
 			if (intersectRoom(r, index, hit)) {
 				hitRoom = index;
+				if (hit.material == DIFFUSE && !hit.light)
+					hit.color *= patternColor(hit.pattern, hit.uv);
 				return true;
 			}
 			// Nothing in this room. Which side of it does the ray leave through first?
@@ -2137,13 +2253,10 @@ struct PathTracer {
 					glm::vec3 L = shade(ray, hit, hitRoom, 0, rng, -1);
 					if (hit.light)
 						value = glm::vec4(L, 0.0f);
-					else {
-						L = glm::min(L, glm::vec3(traceClamp));
-						if (hit.material == DIFFUSE)
-							value = glm::vec4(L / hit.color, 1.0f);
-						else
-							value = glm::vec4(L, 0.0f);
-					}
+					else if (hit.material == DIFFUSE)
+						value = glm::vec4(glm::min(L / hit.color, glm::vec3(traceClamp)), 1.0f);
+					else
+						value = glm::vec4(glm::min(L, glm::vec3(traceClamp)), 0.0f);
 				}
 
 				int i = y * width + x;
@@ -2260,21 +2373,24 @@ int main(void)
 		std::cerr << "Failed to load shaders." << std::endl;
 	}
 
-	// Procedural textures
-	GLuint floorTexture = createFloorTexture();
-	GLuint plasterTexture = createPlasterTexture();
+	// Procedural surface patterns. They stay bound to texture unit 1 for the whole program
+	// (as a texture array, so the 2D textures of the post-processing do not replace them).
+	GLuint patternTexture = createPatternTexture();
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D_ARRAY, patternTexture);
+	glActiveTexture(GL_TEXTURE0);
 
 	// The room shell (one mesh for every room) and the instanced foreground objects
 	Room room;
-	room.initialize(roomProgramID, floorTexture, plasterTexture);
+	room.initialize(roomProgramID);
 
 	InstancedMesh blocks;
 	blocks.buildBlock();
-	blocks.initialize(objectProgramID, plasterTexture);
+	blocks.initialize(objectProgramID);
 
 	InstancedMesh spheres;
 	spheres.buildSphere(24, 32);
-	spheres.initialize(objectProgramID, plasterTexture);
+	spheres.initialize(objectProgramID);
 
 	generateWorld(blocks, spheres);
 
@@ -2284,7 +2400,7 @@ int main(void)
 
 	// The jogging character (Lab 4)
 	MyBot bot;
-	bot.initialize(botProgramID, plasterTexture, botColor);
+	bot.initialize(botProgramID, botColor);
 
 	// The path tracer (P / L keys), at 1/2 or 1/3 of the window resolution
 	PathTracer tracer;
@@ -2479,8 +2595,7 @@ int main(void)
 	bot.cleanup();
 	post.cleanup();
 	tracer.cleanup();
-	glDeleteTextures(1, &floorTexture);
-	glDeleteTextures(1, &plasterTexture);
+	glDeleteTextures(1, &patternTexture);
 	glDeleteProgram(roomProgramID);
 	glDeleteProgram(objectProgramID);
 	glDeleteProgram(botProgramID);

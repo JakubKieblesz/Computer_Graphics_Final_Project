@@ -15,7 +15,7 @@ layout(location = 4) in vec4 jointWeights;
 out vec3 color;
 out vec3 worldPosition;
 out vec3 worldNormal;
-out vec2 uv;
+out vec3 texCoord;                  // (u, v, pattern)
 
 uniform mat4 VP;                    // projection * view (camera, or the light in the shadow pass)
 uniform mat4 M;                     // model matrix: translate * rotateY * uniform scale
@@ -41,5 +41,5 @@ void main() {
     worldNormal = normalize(mat3(M) * mat3(skinMatrix) * vertexNormal);
 
     color = tint;
-    uv = vertexUV;
+    texCoord = vec3(vertexUV, 0.0);   // layer 0: plaster
 }

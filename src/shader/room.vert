@@ -12,10 +12,11 @@ layout(location = 3) in vec2 vertexUV;
 out vec3 color;
 out vec3 worldPosition;
 out vec3 worldNormal;
-out vec2 uv;
+out vec3 texCoord;          // (u, v, pattern)
 
 uniform mat4 VP;            // projection * view
 uniform vec3 roomOffset;    // where this room is (a multiple of the room size)
+uniform float pattern;      // layer of the pattern texture array
 uniform vec3 tint;          // per-room wall colour (white for the floor, ceiling, etc.)
 
 void main() {
@@ -31,5 +32,5 @@ void main() {
 
     // Texture coordinates (as in Lab 2). The room size is a whole number of texture
     // tiles, so the texture still lines up between neighbouring rooms.
-    uv = vertexUV;
+    texCoord = vec3(vertexUV, pattern);
 }

@@ -12,7 +12,7 @@
 in vec3 color;
 in vec3 worldPosition;
 in vec3 worldNormal;
-in vec2 uv;
+in vec3 texCoord;                            // (u, v, layer of the pattern array)
 
 layout(location = 0) out vec4 hdrColor;      // rgb = direct light (with shadows) + emission, linear HDR, before exposure
                                              // a = 1 where the path tracer can replace the colour, 0 for the character
@@ -31,7 +31,7 @@ uniform vec3 lightIntensity;
 uniform int shadowRadius;
 uniform mat4 lightSpaceMatrices[25];  // per room: light projection * light view (size must match numShadowMaps in main.cpp)
 uniform sampler2D shadowMap;     // the atlas: depth rendered from each room's light, values in [0, 1]
-uniform sampler2D textureSampler; // surface texture (floor tiles or wall plaster)
+uniform sampler2DArray patterns; // surface patterns (chessboard, bricks, wood, ...), one per layer
 uniform vec3 cameraPosition;
 uniform float fogDensity;        // 0 turns the fog off
 uniform vec3 fogColor;           // same as the background colour, so far rooms fade into it
@@ -101,7 +101,7 @@ void main()
 	L = L / dist;
 
 	// Albedo = vertex colour * texture colour (Lab 2)
-	vec3 albedo = color * texture(textureSampler, uv).rgb;
+	vec3 albedo = color * texture(patterns, texCoord).rgb;
 
 	// Lambertian BRDF (albedo / pi) * cos(theta) * point-light intensity with inverse-square falloff
 	float cosTheta = max(dot(N, L), 0.0);
